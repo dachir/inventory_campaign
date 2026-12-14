@@ -265,6 +265,21 @@ class TestDraftGeneration(unittest.TestCase):
         self.assertTrue(payload["can_edit"])
         self.assertTrue(payload["can_generate"])
 
+    def test_generation_mode_is_saved_and_restored_for_campaign(self):
+        self.api._load = lambda *args, **kwargs: (self.parent, self.review)
+        self.parent.db_set = lambda field, value: setattr(self.parent, field, value)
+        self.frappe.has_permission = lambda *args, **kwargs: True
+        self.frappe.get_doc = lambda *args: self.parent
+        self.assertEqual(self.api.load_review("C")["generation_mode"], "session")
+        self.api.save_review("C", self.review.revision(), {}, generation_mode="tab")
+        self.assertEqual(self.parent.audit_generation_mode, "tab")
+        self.assertEqual(self.api.load_review("C")["generation_mode"], "tab")
+        with self.assertRaisesRegex(ValueError, "Mode de génération"):
+            self.api.save_review("C", self.review.revision(), {}, generation_mode="other")
+        self.assertEqual(self.parent.audit_generation_mode, "tab")
+        self.api.save_review("C", self.review.revision(), {}, generation_mode="session")
+        self.assertEqual(self.api.load_review("C")["generation_mode"], "session")
+
     def test_direct_bulk_approval_cannot_skip_multi_warehouse_confirmation(self):
         self.api._load = lambda *args, **kwargs: (self.parent, self.review)
         unprepared = cell_row("one", {"W": [5, 0, 0, 0], "P": [0, 0, 0, 3]}, 0)

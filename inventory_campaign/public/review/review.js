@@ -260,7 +260,8 @@ window.mountReview = function (payload, rpc, closeReview) {
     busy = false,
     pendingJob = false,
     proposal = null,
-    generationMode = 'session';
+    generationMode = payload.generation_mode === 'tab' ? 'tab' : 'session',
+    savedGenerationMode = generationMode;
   const groupID = g => g.rows[0].id;
   const pack = g => [g.recount ? "Recount" : g.done ? "Validated" : "Pending", g.rows.map(r => [r.id, r.off, r.qty, r.q, r.source, r.prepared, r.edited, r.comment, g.writable.map(w => [w, r.cells[w]])])];
   const before = new Map();
@@ -321,12 +322,14 @@ window.mountReview = function (payload, rpc, closeReview) {
       const value = pack(g);
       if (JSON.stringify(value) !== before.get(groupID(g))) changes[groupID(g)] = value;
     }
-    if (Object.keys(changes).length) {
+    if (Object.keys(changes).length || generationMode !== savedGenerationMode) {
       const result = await rpc("save_review", {
         revision,
-        changes: JSON.stringify(changes)
+        changes: JSON.stringify(changes),
+        generation_mode: generationMode
       });
       revision = result.revision;
+      savedGenerationMode = generationMode;
       for (const [key, state] of Object.entries(changes)) {
         byID.get(key).g.legacy = false;
         before.set(key, JSON.stringify(state));
@@ -1381,7 +1384,10 @@ if('ResizeObserver' in window){
     const el = e.target,
       v = views[tab];
     if (el.name === 'generation-mode' && (el.value === 'session' || el.value === 'tab') && el.checked) {
-      generationMode = el.value;
+      if (generationMode !== el.value) {
+        generationMode = el.value;
+        mark();
+      }
       return;
     }
     if (el.dataset.ex && payload.can_edit !== false) {

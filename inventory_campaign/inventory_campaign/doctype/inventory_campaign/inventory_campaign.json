@@ -19,6 +19,7 @@
   "allowed_network_ssid",
   "allowed_ip_range",
   "server_reachable_url",
+  "audit_generation_mode",
   "summary_section",
   "total_sessions",
   "total_items_counted",
@@ -192,6 +193,15 @@
    "print_hide": 1,
    "read_only": 1,
    "search_index": 1
+  },
+  {
+   "fieldname": "audit_generation_mode",
+   "fieldtype": "Select",
+   "label": "Audit Generation Mode",
+   "options": "\nsession\ntab",
+   "read_only": 1,
+   "hidden": 1,
+   "no_copy": 1
   }
  ],
  "grid_page_length": 50,

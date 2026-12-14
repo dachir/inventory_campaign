@@ -183,7 +183,9 @@ def load_review(campaign):
                     and frappe.has_permission(SESSION, ptype="write")
                     and all(frappe.has_permission(SESSION, ptype="write", doc=frappe.get_doc(SESSION, name))
                             for name in sessions))
+    mode = getattr(parent, "audit_generation_mode", None) or "session"
     return {"campaign": campaign, "branch": parent.branch, "data": review.data, "states": review.states,
+            "generation_mode": mode if mode in ("session", "tab") else "session",
             "quality_version": 2, "positions": review.positions, "can_edit": can_edit,
             "revision": review.revision(), "can_generate": bool(can_edit and frappe.has_permission(COUNT, ptype="create"))}
 
@@ -224,9 +226,10 @@ def duplicate_rows(campaign):
 
 @frappe.whitelist(methods=["POST"])
 @_validate_request
-def save_review(campaign, revision, changes):
-    _, review = _load(campaign, write=True)
+def save_review(campaign, revision, changes, generation_mode=None):
+    parent, review = _load(campaign, write=True)
     _assert_version(review, revision)
+    check(generation_mode is None or generation_mode in ("session", "tab"), "Mode de génération inconnu.")
     values = frappe.parse_json(changes) if isinstance(changes, str) else changes
     check(isinstance(values, dict) and all(
         isinstance(state, list) and len(state) == 2 and isinstance(state[1], list)
@@ -239,6 +242,8 @@ def save_review(campaign, revision, changes):
                     check(row[5] is True, "Préparez la répartition entre emplacements avant de valider.")
     records, _ = review.apply(values, frappe.session.user, now())
     _persist(review, records)
+    if generation_mode is not None and generation_mode != (getattr(parent, "audit_generation_mode", None) or "session"):
+        parent.db_set("audit_generation_mode", generation_mode)
     return {"revision": review.revision(), "saved": len(records)}
 
 

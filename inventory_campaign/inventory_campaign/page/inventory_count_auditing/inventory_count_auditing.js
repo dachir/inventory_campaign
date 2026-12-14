@@ -69,7 +69,7 @@ frappe.pages["inventory-count-auditing"].on_page_load = function (wrapper) {
                     set_field(current); set_url(current); console.error(error);
                 }
             };
-            next.src = '/assets/inventory_campaign/review/index.html?v=031';
+            next.src = '/assets/inventory_campaign/review/index.html?v=032';
             area.append(next);
         } catch (error) {
             if (seq !== request) return;
