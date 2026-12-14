@@ -1,0 +1,14 @@
+Installer le code inventory_campaign de cette livraison et migrer le site de recette avant de modifier le rapport.
+
+Ouvrir le Report existant « Inventory Cross-Session Duplicates ».
+Conserver Script Report, Reference DocType Inventory Session et Is Standard No.
+Sauvegarder la version des deux scripts en place et la liste des rôles.
+Remplacer intégralement Report Script par le contenu de inventory_cross_session_duplicates.py.
+Remplacer intégralement JavaScript par le contenu de inventory_cross_session_duplicates.js.
+Conserver un seul filtre obligatoire inventory_campaign (Link vers Inventory Campaign).
+Le bouton Revue des comptages ouvre la campagne sélectionnée, y compris les lignes uniques.
+L’application reste aussi accessible directement depuis Inventory Campaign.
+Le rapport lit les données via la méthode autorisée inventory_campaign.api.count_review.duplicate_rows.
+Ne jamais installer le HTML de démonstration dans les assets publics.
+
+Le guide INTEGRATION_CODEX.md à la racine couvre les contrôles, les tests et le retour arrière.

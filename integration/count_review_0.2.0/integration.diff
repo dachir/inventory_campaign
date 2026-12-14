@@ -1,0 +1,1630 @@
+--- a/inventory_campaign/__init__.py
++++ b/inventory_campaign/__init__.py
+@@ -1 +1 @@
+-__version__ = "0.1.0"
++__version__ = "0.2.0"
+--- a/inventory_campaign/api/count_review.py
++++ b/inventory_campaign/api/count_review.py
+@@ -73,11 +73,41 @@
+     """ + lock, (campaign,), as_dict=True)
+     _all_visible(COUNT, {"inventory_campaign": campaign, "docstatus": ["<", 2]}, {c.name for c in prior})
+     reserved, consumed = history(prior)
++    # A corrected or generated row may no longer have an active draft. Keep
++    # its warehouse out of the review, including other rows' stock snapshots.
++    terminal = frappe.db.sql("""
++        SELECT i.item_code, TRIM(i.location_warehouse) AS warehouse,
++               i.custom_review_decision_json AS decision
++        FROM `tabInventory Session` s JOIN `tabInventory Session Item` i ON i.parent=s.name
++        WHERE s.campaign=%s AND s.docstatus=1 AND i.parenttype='Inventory Session'
++          AND i.parentfield='items' AND JSON_UNQUOTE(JSON_EXTRACT(
++          NULLIF(i.custom_review_decision_json,''),'$.review_status')) IN ('Generated','Corrected','Excluded')
++    """ + lock, (campaign,), as_dict=True)
++    for row in terminal:
++        rec = frappe.parse_json(row.decision)
++        consumed.add((row.item_code, row.warehouse, "A"))
++        if rec.get("decision") == "Exclude":
++            continue
++        if rec.get("match_type") == "MOVED" and rec.get("matched_warehouse"):
++            consumed.add((row.item_code, rec["matched_warehouse"], rec.get("matched_status") or "A"))
++        for entry in rec.get("warehouses") or []:
++            for status in entry.get("applied_statuses") or []:
++                consumed.add((row.item_code, entry["warehouse"], status))
+     params = {"campaign": campaign}
+     skip = ""
+     if reserved:
+         skip = " AND i.name NOT IN %(reserved)s "
+         params["reserved"] = tuple(sorted(reserved))
++    if terminal:
++        skip += """ AND NOT EXISTS (
++            SELECT 1 FROM `tabInventory Session` hs
++            JOIN `tabInventory Session Item` hi ON hi.parent=hs.name
++            WHERE hs.campaign=s.campaign AND hs.docstatus=1
++              AND hi.parenttype='Inventory Session' AND hi.parentfield='items'
++              AND hi.item_code=i.item_code AND TRIM(hi.location_warehouse)=TRIM(i.location_warehouse)
++              AND JSON_UNQUOTE(JSON_EXTRACT(NULLIF(hi.custom_review_decision_json,''),'$.review_status'))
++                  IN ('Generated','Corrected','Excluded')
++        ) """
+     # Filter IDs AND target keys before assigning tabs. Pending approvals are
+     # restored until the entire campaign batch is actually generated.
+     rows = frappe.db.sql("""
+@@ -149,6 +179,7 @@
+ def load_review(campaign):
+     parent, review = _load(campaign)
+     return {"campaign": campaign, "branch": parent.branch, "data": review.data, "states": review.states,
++            "quality_version": 2, "positions": review.positions,
+             "revision": review.revision(), "can_generate": bool(frappe.has_permission(COUNT, ptype="create"))}
+ 
+ 
+@@ -173,6 +204,15 @@
+     _, review = _load(campaign, write=True)
+     _assert_version(review, revision)
+     values = frappe.parse_json(changes) if isinstance(changes, str) else changes
++    check(isinstance(values, dict) and all(
++        isinstance(state, list) and len(state) == 2 and isinstance(state[1], list)
++        and all(isinstance(row, list) and len(row) == 9 for row in state[1])
++        for state in values.values()), "Rechargez la revue pour utiliser la répartition par emplacement.")
++    for phase, rows in values.values():
++        if phase == "Validated":
++            for row in rows:
++                if not row[1] and isinstance(row[8], list) and len(row[8]) > 1:
++                    check(row[5] is True, "Préparez la répartition entre emplacements avant de valider.")
+     records, _ = review.apply(values, frappe.session.user, now())
+     _persist(review, records)
+     return {"revision": review.revision(), "saved": len(records)}
+@@ -183,7 +223,9 @@
+     rows = [row for parts in plan.values() for row in parts]
+     return {"sessions": len(plan), "details": len(rows), "retained": len(review.groups),
+             "excluded": len(review.raw) - len(review.groups),
+-            "moves": sum(r["decision"]["location_warehouse"] != r["key"][1] for r in rows),
++            "moves": sum(r["match_type"] == "MOVED" and r["decision"] == "Keep"
++                         for r in review.records.values()),
++            "by_status": {s: sum(r["key"][2] == s for r in rows) for s in ("A", "Q", "R", "5K")},
+             "target_date": str(nowdate())}
+ 
+ 
+@@ -265,5 +307,7 @@
+     for row in rows:
+         record = frappe.parse_json(row.decision)
+         if (row.parent == source.name or (row.item_code, row.warehouse) in targets
+-                or (row.item_code, record.get("matched_warehouse")) in targets):
++                or (row.item_code, record.get("matched_warehouse")) in targets
++                or any((row.item_code, w["warehouse"]) in targets and w.get("applied_statuses")
++                       for w in record.get("warehouses") or [])):
+             frappe.throw("Ces données font déjà partie de la revue de campagne. Utilisez cette revue.")
+--- a/inventory_campaign/api/review_drafts.py
++++ b/inventory_campaign/api/review_drafts.py
+@@ -23,13 +23,18 @@
+     source = {
+         "inventory_session": sid, "row_id": rid, "duplicate_row_ids": line["others"],
+         "component": "review_" + status, "qty": line["after"],
++        "warehouse": wh, "quality_status": status, "review_version": record["version"],
++        "warehouse_distribution": next((part["choice"] for part in record.get("warehouses", [])
++                                        if part["warehouse"] == wh), None),
++        "snapshot_row_id": line["snapshot_id"],
++        "snapshot_date": str(line["snapshot_date"]) if line["snapshot_date"] else None,
+         "physical_total_qty": record["corrected_qty"], "match_type": record["match_type"],
+         "matched_system": match, "reviewed_by": record["reviewed_by"],
+         "reviewed_at": record["reviewed_at"], "original_qty": record["original_qty"],
+         "final_distribution": record["final_distribution"], "comments": record["comments"],
+     }
+     occurrences = [{"warehouse": wh, "status": status, "qty": line["before"],
+-                    "source_row_ids": [rid], "consumed_by_matching": bool(
++                    "source_row_ids": [line.get("snapshot_id") or rid], "consumed_by_matching": bool(
+                         match and wh == match["warehouse"] and status == match["status"]
+                     )}] if line["before"] else []
+     detail, _, _ = _roll_forward_detail(
+@@ -50,6 +55,10 @@
+                 "company": parent.company, "branch": parent.branch, "disabled": 0},
+                 pluck="name", limit_page_length=0))
+     check(set(warehouses) == valid, "Vérifiez les droits, la société et la succursale des emplacements.")
++    statuses = sorted({key[2] for key in required})
++    configured = set(frappe.get_all("Quality Status", filters={"name": ["in", statuses]},
++                                    pluck="name", limit_page_length=0))
++    check(set(statuses) == configured, "Statut qualité manquant dans ERPNext. Vérifiez A, Q, R et 5K.")
+     current = {}
+     # One snapshot for the whole job, including locations of confirmed moves.
+     for row in _query_inventory_snapshot(company=parent.company, branch=parent.branch,
+--- a/inventory_campaign/public/js/count_review.js
++++ b/inventory_campaign/public/js/count_review.js
+@@ -40,7 +40,7 @@
+             frappe.msgprint(__("Écran de revue indisponible. Vérifiez les fichiers publics de l’application."));
+         }
+     };
+-    host.src = "/assets/inventory_campaign/review/index.html?v=010";
++    host.src = "/assets/inventory_campaign/review/index.html?v=020";
+     document.body.style.overflow = "hidden";
+     document.body.appendChild(host);
+ };
+--- a/inventory_campaign/public/review/index.html
++++ b/inventory_campaign/public/review/index.html
+@@ -177,8 +177,6 @@
+  #drawer .quality th:first-child{font-size:12px;padding-left:5px}
+ }
+ @media(max-width:1040px){
+- main.withSide{grid-template-columns:minmax(0,1fr)}
+- #drawer{grid-row:1;max-width:690px;justify-self:end}
+  #drawer .quality th,#drawer .quality td{height:35px;padding-block:3px}
+  #drawer .quality thead th{height:35px}
+  .withSide #listing>.scroll{max-height:62vh}
+@@ -231,16 +229,126 @@
+ @media(max-width:1150px){
+  #layout{--side-width:max(340px,34%);--side-gap:10px}
+ }
++/* Keep both panels on the same row, including inside a narrow preview.
++   Preserve all columns. Only the listing itself scrolls horizontally. */
+ @media(max-width:1040px){
+- #layout{--side-width:min(100%,690px);grid-template-rows:minmax(0,0fr) auto;transition:grid-template-rows var(--slide-time) var(--slide-ease),row-gap var(--slide-time) var(--slide-ease)}
+- #layout.withSide{grid-template-rows:minmax(0,1fr) auto;row-gap:10px}
+- #layout #main,#layout.withSide #main{grid-area:2/1;margin-right:0}
+- #layout #drawer{border:0;box-shadow:0 0 0 1px #d6dfec,0 3px 9px #1d355408}
++ #layout{--side-width:clamp(294px,34vw,348px);--side-gap:10px}
++ #layout #main{isolation:isolate;transition:none}
++ #layout #drawer{justify-self:end;align-self:start;position:sticky;top:7px}
++ #layout.withSide #listing>.scroll{max-width:100%;overscroll-behavior-x:contain;max-height:max(230px,calc(100dvh - 435px))}
++ .withSide .gridlist .last{position:sticky;right:0;z-index:1;background:#f8faff;box-shadow:-1px 0 var(--line)}
++ .withSide .gridlist th.last{z-index:3;background:#f1f4f9}
++ .withSide .gridlist tr.selected td.last{background:#e4eeff}
++ .withSide .gridlist tr.strike.selected td.last{background:#fff2f4}
++ .withSide .gridlist .last:is(td,th){min-width:64px;width:64px;padding-inline:4px}
++ .withSide .gridlist .showDetail{min-width:52px;padding-inline:6px}
++ .withSide .tools .side{width:auto;flex:1 1 235px}
++ .withSide .tools .search{width:136px;min-width:112px;flex:1 1 120px}
++ .withSide .tools .hintwrap,.withSide .actions .pages{flex-wrap:wrap;max-width:100%}
++ .withSide .actions .pages{gap:6px;font-size:12px}
++ .withSide .gridlist .session,.withSide .gridlist .location{font-size:12px}
++ .withSide .gridlist .badge{padding-inline:5px}
++ .withSide .gridlist .num .entry{min-width:48px;max-width:56px;font-size:13px}
++ .withSide .gridlist th{font-size:11.5px}
++ .withSide .gridlist .itemInfo{min-width:97px}
++}
++@media(min-width:621px) and (max-width:900px){
++ #layout{--side-gap:8px}
++ .withSide .tools,.withSide .actions{padding:9px;gap:7px}
++ .withSide .tools .row{gap:6px}
++ .withSide .tools h2{font-size:14px}
++ .withSide #pickBar{padding:7px 9px}
++ .withSide .stripButtons{gap:2px;flex-wrap:wrap}
++ .withSide .actions .buttons{margin-left:auto}
++ .withSide .pages .split{display:none}
++ .withSide .actions .pages .jumper{width:40px}
++}
++@media(max-width:900px){
++ #drawer .quality.byWarehouse .opener{font-size:11.5px;gap:1px}
++ #drawer .quality.byWarehouse .opener svg{width:10px;flex-basis:10px}
++ #drawer .quality.byWarehouse th:first-child{width:25%;padding-left:4px}
++}
++/* For phone-sized windows the same slide comes over the right edge.
++   The original table and its controls keep their vertical position. */
++@media(max-width:620px){
++ #layout{--side-width:min(300px,calc(100% - clamp(40px,14vw,62px)))}
++ #layout.withSide #main{margin-right:0}
++ #layout #drawer{z-index:4;box-shadow:-4px 4px 22px #162d4d30,0 0 0 1px #ced9e9}
++ #layout #drawer{scroll-margin-block-end:114px}
++ /* Share the listing row: the controls above it can wrap without shifting the overlay. */
++ @supports(grid-template-rows:subgrid){
++  #layout{grid-template-rows:auto auto auto auto auto}
++  #layout #main,#layout.withSide #main{
++   grid-area:1/1/6/2;display:grid;grid-template-columns:minmax(0,1fr);
++   grid-template-rows:subgrid;align-self:stretch
++  }
++  #layout #main #listing,#layout #drawer{grid-area:5/1;min-width:0}
++ }
++}
++@media(max-width:355px){
++ #drawer .quality.byWarehouse .opener{font-size:10.5px}
++ #drawer .quality.byWarehouse .opener svg{width:8px;flex-basis:8px}
++ #drawer .quality.byWarehouse th:first-child{width:27%;padding-left:2px}
+ }
+ @media(prefers-reduced-motion:reduce){
+  #layout,#layout.withSide{--slide-time:0s}
+ }
+ 
++/* Extension inside the V2 table. V2 owns the placement, width, header and slide. */
++#layout #drawer{max-height:min(470px,var(--detail-space,calc(100dvh - 108px)));overflow:auto;scrollbar-width:thin;scrollbar-color:#c7d4e6 transparent;overscroll-behavior:contain}
++#drawer .quality.byWarehouse thead th{position:sticky;top:0;z-index:2;background:#f1f5fa}
++#drawer .quality.byWarehouse tbody.parent tr{cursor:pointer}
++#drawer .quality.byWarehouse tbody.parent tr:hover{background:#f2f6fc}
++#drawer .quality.byWarehouse .parent.choice tr{background:#eaf2ff}
++#drawer .quality.byWarehouse .parent.choice tr:hover{background:#deebff}
++#drawer .quality.byWarehouse .parent tr>*{border-bottom:1px solid var(--line)}
++#drawer .quality.byWarehouse .parent.diff tr>*{border-bottom:0}
++#drawer .quality.byWarehouse .opener{background:none;border:0;box-shadow:none;margin:0;padding:0;display:flex;align-items:center;justify-content:flex-start;gap:4px;width:100%;font:inherit;min-height:24px;color:inherit}
++#drawer .quality.byWarehouse .opener svg{width:12px;height:12px;flex:0 0 12px;color:#617690;transition:transform .18s ease}
++#drawer .quality.byWarehouse .opener[aria-expanded=true] svg{transform:rotate(90deg)}
++#drawer .quality.byWarehouse .opener:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
++#drawer .quality.byWarehouse .parent.choice th{font-weight:600;color:var(--blue)}
++#drawer .quality.byWarehouse .parent.choice svg{color:var(--blue)}
++#drawer .quality.byWarehouse .sub[hidden]{display:none}
++#drawer .quality.byWarehouse .sub:not([hidden]){animation:detail-in .16s ease-out}
++#drawer .quality.byWarehouse tbody.sub tr>*{background:#f9fbfe;color:#44566e;font-size:12px;height:30px;padding:4px 3px;border-bottom:1px solid #e9eef5;font-weight:400;line-height:1.28}
++#drawer .quality.byWarehouse tbody.sub tr>th{font-size:11.5px;padding-left:12px;overflow-wrap:anywhere}
++#drawer .quality.byWarehouse tbody.sub tr>td:last-child{font-weight:600}
++#drawer .quality.byWarehouse tbody.sub.choice tr>*{height:35px;background:#f5f9ff}
++#drawer .quality.byWarehouse tbody.sub tr:hover>*{background:#eff5ff}
++#drawer .quality.byWarehouse .fromOther{display:block;font-size:10px;color:#74849b}
++#drawer .quality.byWarehouse .entry{border-radius:5px;min-width:0;width:100%;height:27px;padding:3px 1px;font-size:12.5px;border:1px solid #cad6e7;text-align:center;background:white}
++#drawer .quality.byWarehouse .entry.edited{color:#185abb;background:#eaf3ff;border-color:#9fc4f3}
++#drawer .quality.byWarehouse .entry.blankCell{border:1px dashed #d2b47f;background:#fffdf6}
++#drawer .quality.byWarehouse .entry:focus{border-color:#2c65dc;box-shadow:0 0 0 1px #2766ce25;background:white}
++#drawer .quality.byWarehouse .entry.wrong{border-color:#bc363b;background:#fff4f3}
++#drawer .quality.byWarehouse .zeroAction{font-size:11px;font-weight:600;border:1px solid #c5d7f2;color:#1a5ab7;background:#fff;min-height:23px;padding:2px 5px;border-radius:5px}
++#drawer .quality.byWarehouse .zeroAction:hover{background:#dcecff}
++#drawer .quality.byWarehouse .pendingMark{color:#985909;font-size:11px}
++#drawer .quality.byWarehouse .parent.diff td{font-weight:600}
++#drawer .quality.byWarehouse .over{color:var(--red)}
++#drawer .quality.byWarehouse .missing,#drawer .quality.byWarehouse .neutral{color:#8796a9}
++#drawer .quality.byWarehouse tbody.sub .nodata{font-size:12px;text-align:left;padding-left:12px}
++@keyframes detail-in{from{opacity:.35;transform:translateY(-2px)}to{opacity:1;transform:none}}
++@media(prefers-reduced-motion:reduce){#drawer .quality.byWarehouse .sub:not([hidden]){animation:none}}
++@media(max-width:1150px){
++ #drawer .quality.byWarehouse .opener{font-size:12px;gap:2px}
++ #drawer .quality.byWarehouse tbody.sub tr>th{padding-left:6px;font-size:11px}
++ #drawer .quality.byWarehouse tbody.sub tr>*{padding-inline:2px}
++}
++/* Match V2's compact row heights and keep the V2 layout on smaller screens. */
++@media(max-width:1040px){
++ #drawer .quality.byWarehouse tbody.parent.choice tr>*{height:40px}
++ #drawer .quality.byWarehouse .opener{gap:2px;font-size:12px}
++}
++@media(max-width:550px){
++ #drawer .quality.byWarehouse .opener{gap:1px;font-size:11.5px}
++ #drawer .quality.byWarehouse tbody.sub tr>th{padding-left:5px}
++ #drawer .quality.byWarehouse .entry{height:30px;font-size:14px}
++}
++
++#drawer .quality.byWarehouse .sub tr.referenceOnly>*{color:#5f6f83;background:#f3f5f8}
++#drawer .quality.byWarehouse .sub .notApplied span{color:#64748b;text-decoration:underline dotted;text-underline-offset:3px}
+ dialog:modal{max-height:90vh} body[inert]{opacity:.74} </style></head><body><header id="head"></header><main id="layout" class="frame"><section class="panel" id="main"></section><aside id="drawer" role="dialog" aria-modal="false" aria-labelledby="detailHeading" hidden></aside></main><footer id="foot"></footer><dialog id="dialog"></dialog><div role="status" aria-live="polite" id="toast"></div>
+-<script src="./review.js?v=010"></script>
++<script src="./review.js?v=020"></script>
+ </body></html>
+--- a/inventory_campaign/public/review/review.js
++++ b/inventory_campaign/public/review/review.js
+@@ -55,6 +55,92 @@
+     dist[k] = round(dist[k] + u);
+     return dist;
+   };
++  if (payload.quality_version !== 2 || !payload.positions) {
++    throw new Error('Actualisez les assets et le serveur de la revue des comptages.');
++  }
++
++  function totals(arrays) {
++    return statuses.map((_, i) => round(arrays.reduce((n, a) => n + a[i], 0)));
++  }
++
++  function sessionMap(r) {
++    return {[r.g.wh]: r.source === null ? null : projection(r, r.source)};
++  }
++
++  function initialCells(r) {
++    const physical = sessionMap(r);
++    return Object.fromEntries(r.g.locations.map(w => [w, physical[w] || zero()]));
++  }
++
++  function resetCells(r) {
++    r.cells = initialCells(r);
++    r.q = totals(Object.values(r.cells));
++  }
++
++  function changedAllocation(r) {
++    const initial = initialCells(r);
++    return r.g.writable.some(w => !equal(r.cells[w], initial[w]));
++  }
++
++  function incomplete(r) {
++    return r.off || r.prepared || r.g.done ? [] : r.g.writable.filter(w => w !== r.g.wh);
++  }
++
++  const known = a => a && a.every(Number.isFinite);
++  const canEdit = r => !!r && !r.off && !r.g.done && !r.g.recount && r.source !== null && !generated;
++  const hasChoice = r => !r.off && r.source !== null;
++  function difference(r, w) {
++    if (!hasChoice(r) || !r.sys || !r.g.writable.includes(w)) return null;
++    return r.cells[w].map((n, i) => round(n - (r.erp[w]?.[i] || 0)));
++  }
++
++  function overallDiff(r) {
++    if (!hasChoice(r) || !r.sys) return null;
++    return totals(r.g.writable.map(w => difference(r, w)));
++  }
++
++  function applicable(r, w, i) {
++    const m = r.stock[r.source];
++    return r.g.writable.includes(w) && (r.cells[w][i] > 0 ||
++      (w === r.g.wh && !!r.erp[w]?.[i]) || (m && m[0] === w && m[1] === statuses[i]));
++  }
++
++  // Preserve the accounting scope of unchanged V1 approvals, even when
++  // an excluded duplicate recorded additional statuses on this warehouse.
++  function originalDecision(g) {
++    return g.legacy && JSON.stringify(pack(g)) === before.get(groupID(g));
++  }
++
++  function originalBalance(r) {
++    const at = r.stock.filter(e => e[0] === r.g.wh);
++    return at.length ? statuses.map(k => at.find(e => e[1] === k)?.[2] || 0) : null;
++  }
++
++  function appliedStatuses(r, w) {
++    if (originalDecision(r.g)) {
++      const m = r.stock[r.source];
++      if (w !== r.g.wh) return m && m[0] === w ? [m[1]] : [];
++      const old = originalBalance(r);
++      const result = statuses.filter((_, i) => r.q[i] || old?.[i]);
++      return result.length ? result : ['A'];
++    }
++    const result = statuses.filter((_, i) => applicable(r, w, i));
++    if (!result.length && w === r.g.wh &&
++        !r.g.writable.some(loc => statuses.some((_, i) => applicable(r, loc, i)))) return ['A'];
++    return result;
++  }
++
++  function warehouseJSON(r, resolved) {
++    return r.positions.map(([warehouse, mode, observed_in, erp, sources]) => ({
++      warehouse, mode, observed_in, snapshot_row_ids: distribution(sources),
++      session: distribution(sessionMap(r)[warehouse]),
++      erpnext: distribution(erp),
++      choice: hasChoice(r) && mode !== 'physical' ? distribution(r.cells[warehouse]) : null,
++      difference: distribution(difference(r, warehouse)),
++      applied_statuses: resolved ? appliedStatuses(r, warehouse) : []
++    }));
++  }
++
+   const tabs = data.map((a, t) => a.map(([item, wh, name, uom, items], i) => {
+     const def = t === 0 ? initial(items) : 0,
+       g = {
+@@ -69,6 +155,12 @@
+         recount: false,
+         when: null
+       };
++    const places = payload.positions[items[0][0]];
++    g.locations = places.map(e => e[0]);
++    g.physical = places.filter(e => e[1] !== 'stock').map(e => e[0]);
++    g.writable = places.filter(e => e[1] !== 'physical').map(e => e[0]);
++    g.sources = new Map(places.map(e => [e[0], e[2]]));
++    g.inventory = places.filter(e => e[3]).map(e => e[0]);
+     g.rows = items.map(([id, s, orig, stamp, stock], j) => {
+       let r = {
+           g,
+@@ -80,16 +172,13 @@
+           j,
+           dom: t + '_' + i + '_' + j,
+           count: sum(orig)
+-        },
+-        sys = zero(),
+-        seen = false;
+-      stock.forEach(([w, k, v]) => {
+-        if (w === wh) {
+-          seen = true;
+-          sys[statuses.indexOf(k)] = round(sys[statuses.indexOf(k)] + v);
+-        }
+-      });
+-      r.sys = seen ? sys : null;
++        };
++      r.expanded = new Set();
++      r.originalStock = stock;
++      r.physicalNames = [wh];
++      r.positions = payload.positions[id];
++      r.erp = Object.fromEntries(r.positions.filter(e => e[3]).map(e => [e[0], e[3]]));
++      r.sys = g.inventory.length ? totals(Object.values(r.erp)) : null;
+       r.candidates = stock.map((e, k) => k).filter(k => !stock[k][3] && round(stock[k][2]) === r.count);
+       let exact = r.candidates.filter(k => stock[k][0] === wh);
+       if (exact.length) r.candidates = exact;
+@@ -117,17 +206,17 @@
+     r.source = r.initialSource;
+     r.off = r.g.t === 0 && r.j !== r.g.def;
+     r.qty = r.count;
+-    r.q = projection(r, r.source);
++    resetCells(r);
+     r.edited = false;
+     r.prepared = false;
+     r.comment = '';
+     r.when = null;
+   }
+   rows.forEach(resetRow);
+-  const mod = r => r.qty !== r.count || r.source !== r.initialSource || !equal(r.q, projection(r, r.source)) || !!r.comment;
++  const mod = r => r.qty !== r.count || r.source !== r.initialSource || changedAllocation(r) || !!r.comment;
+   const fullDist = r => r.q.length === 4 && r.q.every(v => Number.isFinite(v) && v >= 0) && sum(r.q) === r.qty;
+   const refTaken = (r, k) => k !== null && k >= 0 && uses.has(r.code(k)) && [...uses.get(r.code(k))].some(g => g !== r.g && g.rows.some(x => !x.off && (x.prepared || g.done) && x.source !== null && x.source >= 0 && x.code(x.source) === r.code(k)));
+-  const settled = r => r.source !== null && fullDist(r) && !r.edited && !refTaken(r, r.source);
++  const settled = r => !incomplete(r).length && r.source !== null && fullDist(r) && !r.edited && !refTaken(r, r.source);
+   const ready = (g, onlyDone = false) => !g.recount && (!onlyDone || g.done) && keep(g).length === 1 && settled(keep(g)[0]);
+   const blocked = g => !ready(g);
+   const defaults = t => ({
+@@ -173,17 +262,25 @@
+     pendingJob = false,
+     proposal = null;
+   const groupID = g => g.rows[0].id;
+-  const pack = g => [g.recount ? "Recount" : g.done ? "Validated" : "Pending", g.rows.map(r => [r.id, r.off, r.qty, r.q, r.source, r.prepared, r.edited, r.comment])];
++  const pack = g => [g.recount ? "Recount" : g.done ? "Validated" : "Pending", g.rows.map(r => [r.id, r.off, r.qty, r.q, r.source, r.prepared, r.edited, r.comment, g.writable.map(w => [w, r.cells[w]])])];
+   const before = new Map();
+ 
+   function load() {
+     for (const g of flat) {
+       const state = payload.states[groupID(g)];
+       if (state) {
++        g.legacy = state[1][0].length === 8;
+         g.recount = state[0] === "Recount";
+         g.done = state[0] === "Validated";
+-        for (const [id, off, qty, q, source, prepared, edited, comment] of state[1]) {
+-          Object.assign(byID.get(id), {
++        for (const [id, off, qty, q, source, prepared, edited, comment, cells] of state[1]) {
++          const row = byID.get(id);
++          // V1 stored only an aggregate on the physical location.
++          const restored = Object.fromEntries(g.locations.map(w => [w, zero()]));
++          if (cells) {
++            for (const [w, parts] of cells) restored[w] = [...parts];
++          } else restored[g.wh] = [...q];
++          Object.assign(row, {
++            cells: restored,
+             off,
+             qty,
+             q,
+@@ -230,7 +327,10 @@
+         changes: JSON.stringify(changes)
+       });
+       revision = result.revision;
+-      for (const [key, state] of Object.entries(changes)) before.set(key, JSON.stringify(state));
++      for (const [key, state] of Object.entries(changes)) {
++        byID.get(key).g.legacy = false;
++        before.set(key, JSON.stringify(state));
++      }
+     }
+     dirty = false;
+     saveMsg = "saved";
+@@ -341,19 +441,20 @@
+     const pending = flat.reduce((n, g) => n + (g.done ? 0 : g.rows.length), 0),
+       n = filled(),
+       ready = valid();
+-    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + tr(' lines to review', ' lignes à vérifier') : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? btn('exit', tr('Close', 'Fermer'), 'blue', 'x') : btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
++    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + units(pending, tr(' line to review', ' ligne à vérifier'), tr(' lines to review', ' lignes à vérifier')) : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? btn('exit', tr('Close', 'Fermer'), 'blue', 'x') : btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
+   }
+ 
+   function matches(g) {
+     const v = views[tab],
+       q = v.search.trim().toUpperCase();
+-    return (!v.wh || g.wh === v.wh) && (!v.only || v.only === 'done' && g.done || v.only === 'pending' && !g.done || v.only === 'block' && blocked(g) || v.only === 'recount' && g.recount || v.only === 'move' && keep(g).some(r => matchType(r) === 'MOVED') || v.only === 'ready' && ready(g) && !g.done) && (!v.session || g.rows.some(r => r.s === v.session)) && (!v.modified || g.rows.some(mod)) && (!q || [g.item, g.name, g.wh, ...g.rows.flatMap(r => [r.s, r.id])].some(s => s.toUpperCase().includes(q)));
++    return (!v.wh || g.locations.includes(v.wh)) && (!v.only || v.only === 'done' && g.done || v.only === 'pending' && !g.done || v.only === 'block' && blocked(g) || v.only === 'recount' && g.recount || v.only === 'move' && keep(g).some(r => matchType(r) === 'MOVED') || v.only === 'ready' && ready(g) && !g.done) && (!v.session || g.rows.some(r => r.s === v.session)) && (!v.modified || g.rows.some(mod)) && (!q || [g.item, g.name, ...g.locations, ...g.rows.flatMap(r => [r.s, r.id])].some(s => s.toUpperCase().includes(q)));
+   }
+   const stateBadge = r => {
+     if (r.off) return tag(tr('Excluded', 'Exclue'), 'bad');
+     if (r.g.recount) return tag(tr('Recount', 'À recompter'), 'warn');
+     if (r.g.done) return tag(generated ? tr('Generated', 'Générée') : tr('Validated', 'Validée'), 'good', 'check');
+     if (r.source === null || refTaken(r, r.source)) return tag(tr('Match', 'Origine ?'), 'warn');
++    if (!r.edited && incomplete(r).length) return tag(tr('Review', 'À confirmer'), 'warn');
+     if (!fullDist(r)) return tag(tr('Allocate', 'À répartir'), 'warn');
+     if (r.edited) return tag(tr('Draft', 'Brouillon'), 'warn');
+     if (matchType(r) === 'MOVED') return tag(tr('Move', 'Déplacement'), 'warn');
+@@ -404,14 +505,15 @@
+       total = groups.length,
+       done = groups.filter(g => g.done).length,
+       b = groups.filter(blocked).length;
+-    const label = num(total) + (tab === 2 ? tr(' items', ' lignes') : tr(' groups', ' groupes'));
++    const label = num(total) + (tab === 2 ? units(total, tr(' item', ' ligne'), tr(' items', ' lignes')) :
++      units(total, tr(' group', ' groupe'), tr(' groups', ' groupes')));
+     const toggle = `<label class="check"><input type="checkbox" class="switch" data-key="modified" ${v.modified ? 'checked' : ''}>${tr('Modified only', 'Modifications seules')}</label>`;
+     const uniqueList = a => [...new Set(a)].sort().map(t => [t, t]),
+       filtered = v.wh || v.session || v.only || v.modified;
+     const review = selectList('only', tr('Review', 'Validation'), [['pending', tr('Pending', 'En attente')], ['ready', tr('Ready', 'Prêt à valider')], ['done', tr('Validated', 'Validé')], ['block', tr('Review needed', 'À résoudre')], ['move', tr('Moves', 'Déplacements')], ['recount', tr('Recount', 'À recompter')]], v.only);
+-    return `<div class="tools"><div class="row hintwrap"><h2>${label}</h2>${done ? tag(num(done) + tr(' validated', tab === 2 ? ' validées' : ' validés'), 'good', 'check') : ''}${b || v.only === 'block' ? btn('blocked', v.only === 'block' ? tr('Show all', 'Tout afficher') : num(b) + tr(' to resolve', ' à résoudre'), 'alertBtn', 'info') : ''}</div>
++    return `<div class="tools"><div class="row hintwrap"><h2>${label}</h2>${done ? tag(num(done) + tr(' validated', (tab === 2 ? ' validée' : ' validé') + (done > 1 ? 's' : '')), 'good', 'check') : ''}${b || v.only === 'block' ? btn('blocked', v.only === 'block' ? tr('Show all', 'Tout afficher') : num(b) + tr(' to resolve', ' à résoudre'), 'alertBtn', 'info') : ''}</div>
+  <div class="row side"><label class="search">${icon('search')}<input id="find" type="search" autocomplete="off" placeholder="${tr('Item, location, session', 'Article, lieu, session')}" value="${esc(v.search)}"></label>${btn('filters', tr('Filters', 'Filtres') + (filtered ? ' •' : ''), v.filters || filtered ? 'hasfilter' : '', 'filter')}</div></div>
+- ${v.filters ? '<div class="filters">' + selectList('wh', tr('Location', 'Emplacement'), uniqueList(groups.map(g => g.wh)), v.wh) + selectList('session', 'Session', uniqueList(groups.flatMap(g => g.rows.map(r => r.s))), v.session) + review + toggle + btn('clear', tr('Clear filters', 'Effacer les filtres'), 'textbtn', 'reset') + '</div>' : ''}`;
++ ${v.filters ? '<div class="filters">' + selectList('wh', tr('Location', 'Emplacement'), uniqueList(groups.flatMap(g => g.locations)), v.wh) + selectList('session', 'Session', uniqueList(groups.flatMap(g => g.rows.map(r => r.s))), v.session) + review + toggle + btn('clear', tr('Clear filters', 'Effacer les filtres'), 'textbtn', 'reset') + '</div>' : ''}`;
+   }
+ 
+   function listing() {
+@@ -484,6 +586,8 @@
+   function record(r) {
+     const g = r.g,
+       st = r.stock[r.source],
++      legacy = originalDecision(g),
++      system = legacy ? originalBalance(r) : r.sys,
+       kept = !r.off,
+       ok = settled(r) && kept && !g.recount && (g.done || r.prepared);
+     const status = g.done ? generated ? r.off ? 'Excluded' : 'Generated' : 'Validated' : g.recount ? 'Recount' : 'Pending';
+@@ -498,8 +602,10 @@
+       original_qty: r.count,
+       corrected_qty: kept ? r.qty : null,
+       session_distribution: r.source === null ? null : distribution(projection(r, r.source)),
+-      system_distribution: distribution(r.sys),
+-      system_basis: r.sys ? 'SNAPSHOT' : 'NO_POSITIVE_BALANCE_RECORDED',
++      version: legacy ? 1 : 2,
++      warehouses: legacy ? undefined : warehouseJSON(r, ok),
++      system_distribution: distribution(system),
++      system_basis: system ? 'SNAPSHOT' : 'NO_POSITIVE_BALANCE_RECORDED',
+       final_distribution: ok ? distribution(r.q) : null,
+       match_type: matchType(r),
+       matched_warehouse: st?.[0] ?? null,
+@@ -522,9 +628,26 @@
+     modal(tr('Child row · JSON', 'Ligne enfant · JSON'), '<div class="muted small">' + tr('Preview before server audit', 'Aperçu avant horodatage par le serveur') + '</div><pre>' + esc(JSON.stringify(content, null, 2)) + '</pre>');
+   }
+ 
+-  function compare(name, a) {
+-    return '<tr><th scope="row">' + name + '</th>' + (a ? [...a, sum(a)] : [null, null, null, null, null]).map(v => '<td>' + (v === null ? '—' : num(v)) + '</td>').join('') + '</tr>';
+-  }
++function fitDetail(){
++ const drawer=$('#drawer');
++ if(!active||!drawer||drawer.hidden)return;
++ const footer=$('#foot').getBoundingClientRect();
++ const bottom=Math.min(window.innerHeight,footer.height?footer.top:window.innerHeight)-10;
++ const y=drawer.getBoundingClientRect().top;
++ drawer.style.setProperty('--detail-space',Math.max(120,Math.floor(bottom-y))+'px');
++}
++let sizeRequest;
++function refreshDetailBounds(){
++ if(sizeRequest)return;
++ sizeRequest=requestAnimationFrame(()=>{sizeRequest=null;fitDetail()});
++}
++window.addEventListener('resize',refreshDetailBounds,{passive:true});
++window.addEventListener('scroll',refreshDetailBounds,{passive:true});
++if('ResizeObserver' in window){
++ const observer=new ResizeObserver(refreshDetailBounds);
++ for(const el of [$('#head'),$('#foot'),$('#main')])observer.observe(el);
++}
++
+   let finishSlide;
+ 
+   function showDetailPanel(dr, open) {
+@@ -560,10 +683,6 @@
+       locked = g.done || g.recount || r.off,
+       edit = !locked && r.source !== null;
+     const choices = r.needsOrigin || r.canMove ? '<label class="pickSource">' + tr('Stock origin', 'Origine du stock') + '<select id="origin" ' + (locked ? 'disabled' : '') + '><option value="">' + tr('Select an origin', 'Sélectionner une origine') + '</option>' + r.candidates.map(k => '<option value="' + k + '" ' + (k === r.source ? 'selected ' : '') + (refTaken(r, k) ? 'disabled' : '') + '>' + esc(r.stock[k][0]) + ' · ' + num(r.stock[k][2]) + ' ' + r.stock[k][1] + (refTaken(r, k) ? tr(' · in use', ' · déjà utilisée') : '') + '</option>').join('') + '<option value="-1" ' + (r.source === -1 ? 'selected' : '') + '>' + tr('No match · manual decision', 'Sans correspondance · décision manuelle') + '</option></select></label>' : '';
+-    const tableHead = '<thead><tr><th>' + btn('fold', '', 'foldIcon', 'x', false, tr('Collapse', 'Replier')) + '</th>' + [...statuses, 'Total'].map(s => '<th>' + s + '</th>').join('') + '</tr></thead>';
+-    const orig = r.source === null ? null : projection(r, r.source);
+-    const inputs = '<tr class="alloc"><th scope="row">' + (g.done && !r.off ? tr('Approved', 'Validée') : tr('Choice', 'Choix')) + '</th>' + r.q.map((n, i) => '<td>' + (edit ? '<input class="entry" type="text" inputmode="decimal" aria-label="' + tr('Quantity in ', 'Quantité en ') + statuses[i] + '" data-quality="' + i + '" maxlength="15" value="' + field(n) + '">' : r.source === null || r.off ? '—' : num(n)) + '</td>').join('') + '<td id="sumD"></td></tr>';
+-    const differences = '<tr class="diffline"><th scope="row">' + tr('vs ERP', 'Écart') + '</th>' + statuses.concat(['']).map((x, i) => '<td id="delta' + i + '"></td>').join('') + '</tr>';
+     const command = g.done ? '' : g.recount ? btn('resume', tr('Resume review', 'Reprendre la revue'), '', 'reset') : r.off ? btn('unexclude', tr('Restore row', 'Rétablir la ligne'), '', 'reset') : btn('prepare', tr('Prepare decision', 'Préparer la décision'), 'blue', 'check');
+     const bar = document.createElement('div');
+     bar.id = 'pickBar';
+@@ -572,8 +691,8 @@
+     $('#listing').before(bar);
+     dr.setAttribute('aria-label', tr('Count details', 'Détail du comptage') + ' · ' + r.s);
+     dr.removeAttribute('aria-labelledby');
+-    dr.innerHTML = `<table class="quality" aria-label="${tr('Quality status', 'Répartition par statut')} · ${esc(r.s)}">${tableHead}<tbody>${compare('Session', orig)}${compare('ERPNext', r.sys)}${inputs}${differences}</tbody></table>`;
+-    refreshSide();
++    paintTable(r);
++    refreshDetailBounds();
+   }
+ 
+   function moreOptions() {
+@@ -599,48 +718,129 @@
+   }
+   const signed = n => n > 0 ? '+' + num(n) : n < 0 ? '−' + num(-n) : '0';
+ 
++  function displayValue(v,isDiff=false) {
++    return v===null||v===undefined?'—':isDiff?signed(v):num(v);
++  }
++  function valuesWithTotal(a) {
++    return a?[...a,known(a)?sum(a):null]:[null,null,null,null,null];
++  }
++  function cellText(n,delta) {
++    const cl=n===null?'missing':delta?(n>0?'positive':n<0?'negative':'neutral'):'';
++    return '<span class="'+cl+'">'+displayValue(n,delta)+'</span>';
++  }
++  function paintTable(r) {
++    const dr=$('#drawer'),g=r.g, mobile=sessionMap(r), scroll=dr.scrollTop;
++    const groups=[
++      ['session','Session',g.physical],['erp','ERPNext',g.inventory],
++      ['choice',tr('Choice','Choix'),g.locations],['diff',tr('Variance','Écart'),g.locations]
++    ];
++    const header='<thead><tr><th>'+btn('fold','','foldIcon','x',false,tr('Close detail','Fermer le détail'))+
++      '</th>'+[...statuses,'Total'].map(s=>'<th scope="col">'+s+'</th>').join('')+'</tr></thead>';
++    const tint={session:'#f1f4fa',erp:'#ecf8f3',choice:'#eaf2ff',diff:'#fff6e9'};
++    const tableBody=groups.map(([key,label,places])=>{
++      const open=r.expanded.has(key), count=places.length;
++      const description=label+' · '+count+' '+(count===1?tr('location','emplacement'):tr('locations','emplacements'));
++      const toggle='<button type="button" class="opener" data-act="expand:'+key+'" aria-expanded="'+open+'" aria-controls="children-'+key+'" title="'+esc(description)+'">'+
++        icon('right')+'<span>'+label+'</span></button>';
++      const head='<tbody class="parent '+key+'"><tr data-section="'+key+'" style="background-color:'+tint[key]+'"><th scope="row" style="font-weight:700">'+toggle+'</th>'+
++        statuses.concat('Total').map((_,i)=>'<td id="agg-'+key+'-'+i+'"></td>').join('')+'</tr></tbody>';
++      let children='';
++      if(open) {
++        children=places.map(w=>{
++          const idx=g.locations.indexOf(w);
++          const other=!r.physicalNames.includes(w)&&!r.originalStock.some(e=>e[0]===w);
++          const absent=key==='session'&&!r.physicalNames.includes(w);
++          const provenance=[...g.sources.get(w)].join(', ');
++          const locked=!g.writable.includes(w);
++          const originLabel=locked?tr('Reviewed on its own count line','À traiter sur sa propre ligne de comptage')+' · '+provenance:absent?tr('Other count, not added','Autre comptage, hors total')+' · '+provenance:provenance;
++          const label='<th scope="row" title="'+esc(originLabel)+'"><span class="placeName">'+esc(w.replace(/ - MCO$/,''))+'</span>'+
++            (absent||other?'<small class="fromOther">'+esc(provenance.split(', ').map(v=>v.replace(/^IS-[0-9]+-/, '…')).join(' · '))+'</small>':'')+'</th>';
++          const editable=key==='choice'&&canEdit(r)&&g.writable.includes(w);
++          let values;
++          if(key==='session'||key==='erp') {
++            const v=key==='session'?mobile[w]:r.erp[w];
++            values=valuesWithTotal(v).map(n=>'<td>'+cellText(n,false)+'</td>').join('');
++          } else if(key==='diff'){
++            values=statuses.concat('Total').map((_,i)=>'<td id="diff-'+idx+'-'+i+'"></td>').join('');
++          } else {
++            values=statuses.map((status,i)=>{
++              const x=r.cells[w][i];
++              return '<td>'+(editable?'<input class="entry" type="text" inputmode="decimal" autocomplete="off" maxlength="15" data-loc="'+idx+'" data-quality="'+i+'" aria-label="'+esc(w)+' · '+status+'" placeholder="0" value="'+field(x)+'">':cellText(locked||r.off||r.source===null?null:x,false))+'</td>'
++            }).join('')+'<td id="choice-total-'+idx+'"></td>';
++          }
++          return '<tr class="'+(locked?'referenceOnly':'')+'" data-warehouse="'+esc(w)+'">'+label+values+'</tr>';
++        }).join('');
++        if(!count)children='<tr><td colspan="6" class="nodata">'+tr('No positive balance recorded','Aucun solde positif enregistré')+'</td></tr>';
++      }
++      return head+'<tbody id="children-'+key+'" class="sub '+key+'" '+(open?'':'hidden')+'>'+children+'</tbody>';
++    }).join('');
++    dr.innerHTML='<table class="quality byWarehouse" aria-label="'+tr('Quantities by warehouse','Quantités par emplacement')+'">'+header+tableBody+'</table>';
++    refreshSide();
++    fitDetail();
++    dr.scrollTop=scroll;
++  }
++
+   function refreshSide() {
+-    if (!active) return;
+-    const r = active,
+-      g = r.g,
+-      source = r.source !== null,
+-      avail = source && !r.off,
+-      invalid = !!$('#layout .entry.wrong'),
+-      values = r.q,
+-      tot = sum(values);
+-    $('#sumD').textContent = avail ? num(tot) : '—';
+-    let delta = avail && r.sys ? [...values.map((n, i) => round(n - r.sys[i])), round(tot - sum(r.sys))] : null;
+-    const baseline = projection(r, r.source);
+-    for (let i = 0; i < 5; i++) {
+-      const e = $('#delta' + i),
+-        d = delta?.[i];
+-      e.textContent = delta ? signed(d) : '—';
+-      e.className = d > 0 ? 'positive' : d < 0 ? 'negative' : 'muted';
+-      const input = $('[data-quality="' + i + '"]');
+-      if (input) input.classList.toggle('edited', baseline[i] !== values[i]);
+-    }
+-    const note = $('#leftNote');
+-    let txt = '',
+-      warn = false;
+-    if (r.off) txt = tr('Excluded', 'Exclue');else if (g.recount) txt = tr('Recount', 'À recompter');else if (g.done) txt = tr('Validated', 'Validée');else if (invalid) {
+-      txt = tr('Invalid quantity', 'Quantité invalide');
+-      warn = true;
+-    } else if (!source || refTaken(r, r.source)) {
+-      txt = tr('Choose origin', 'Origine à confirmer');
+-      warn = true;
+-    } else if (tot !== r.qty) {
+-      txt = tot < r.qty ? num(round(r.qty - tot)) + tr(' to allocate', ' à répartir') : num(round(tot - r.qty)) + tr(' over', ' en trop');
+-      warn = true;
+-    } else if (!delta) txt = tr('No positive balance here', 'Aucun solde positif ici');else txt = num(r.qty) + ' ' + r.g.uom;
+-    note.textContent = txt;
+-    note.classList.toggle('warning', warn);
+-    $('#sumD').classList.toggle('negative', avail && tot !== r.qty);
+-    const b = $('[data-act="prepare"]');
+-    if (b) b.disabled = !source || invalid || tot !== r.qty || refTaken(r, r.source);
++    const r=active;
++    if(!r||!$('#agg-choice-0'))return;
++    const editable=canEdit(r), open=r.expanded.has('choice'), missed=incomplete(r);
++    const available=!r.off&&r.source!==null;
++    const invalid=!!$('#layout .entry.wrong');
++    const defaults=initialCells(r), mobile=sessionMap(r);
++    const aggregates={
++      session:r.source===null?null:totals(Object.values(mobile)),erp:r.sys,
++      choice:available?r.q:null,diff:overallDiff(r)
++    };
++    for(const [key,a] of Object.entries(aggregates)){
++      valuesWithTotal(a).forEach((x,i)=>{
++        const cell=$('#agg-'+key+'-'+i);
++        cell.innerHTML=cellText(x,key==='diff');
++      });
++    }
++    r.g.locations.forEach((w,j)=>{
++      const a=r.cells[w], total=$('#choice-total-'+j);
++      if(total){
++        total.textContent=available&&r.g.writable.includes(w)?num(sum(a)):'—';
++        a.forEach((n,i)=>{
++          const input=$('[data-loc="'+j+'"][data-quality="'+i+'"]');
++          if(input){
++            input.classList.toggle('blankCell',n===0&&missed.includes(w));
++            input.classList.toggle('edited',n!==null&&n!==defaults[w][i]);
++          }
++        });
++      }
++      if(r.expanded.has('diff'))valuesWithTotal(difference(r,w)).forEach((v,i)=>{
++        const cell=$('#diff-'+j+'-'+i);
++        const ignored=i<4&&v!==null&&v!==0&&!applicable(r,w,i);
++        cell.innerHTML=cellText(v,true);
++        cell.classList.toggle('notApplied',ignored);
++        cell.title=ignored?tr('Comparison only. This remote balance is not cleared.',
++          'Comparaison uniquement. Ce solde distant reste inchangé.'):'';
++
++      });
++    });
++    const note=$('#leftNote'), delta=round(r.qty-sum(r.q));
++    const flags=[];
++    if(r.off)flags.push(tr('Excluded','Exclue'));
++    else if(r.g.done)flags.push(tr('Validated','Validée')+(originalDecision(r.g)?' · v1':''));
++    else if(r.g.recount)flags.push(tr('Recount','À recompter'));
++    else if(r.source===null||refTaken(r,r.source))flags.push(tr('Select an origin','Origine à confirmer'));
++    else if(invalid)flags.push(tr('Invalid quantity','Quantité invalide'));
++    else{
++      if (r.g.t===0 && delta) flags.push(tr('Fixed total','Total fixe'));
++      if(delta)flags.push(num(Math.abs(delta))+(delta>0?tr(' to allocate',' à répartir'):tr(' too many',' en trop')));
++      if(missed.length&&!r.edited)flags.push(open?num(missed.length)+(missed.length===1?tr(' location pending',' emplacement à confirmer'):tr(' locations pending',' emplacements à confirmer')):tr('Expand Choice to review','Dépliez Choix pour vérifier'));
++      if(!flags.length)flags.push(num(r.qty)+' '+r.g.uom);
++    }
++    note.textContent=flags.join(' · ');
++    note.classList.toggle('warning',!r.off&&!r.g.done&&(!fullDist(r)||invalid||r.source===null||refTaken(r,r.source)));
++    $('#agg-choice-4').classList.toggle('over',available&&delta!==0);
++    const prepareButton=$('[data-act="prepare"]');
++    if(prepareButton)prepareButton.disabled=!editable||invalid||!fullDist(r)||refTaken(r,r.source);
+   }
+ 
+   function help() {
+-    const hints = fr ? ['Cochez les lignes à exclure. Elles restent visibles, barrées en rouge. Pour les doublons identiques, vous pouvez changer la ligne proposée.', 'Corrigez Retenue dans le tableau. Détail ouvre ou replie la répartition, y compris sur les lignes barrées.', 'Session affecte les utilisables au statut proposé, les quantités à vérifier à Q et les pièces endommagées ou obsolètes à R. Sans correspondance, les utilisables vont en A.', 'ERPNext montre les soldes positifs archivés au même emplacement. Un tiret indique l’absence de solde positif enregistré.', 'Un déplacement confirmé retranche le solde historique à l’origine. Sans certitude, choisissez la ventilation manuelle ou demandez un recomptage dans le menu (…).', 'La somme A, Q, R et 5K doit égaler la quantité retenue. Préparer la décision conserve cette ligne et écarte les autres.', 'Enregistrer conserve le travail en cours dans ERPNext. Valider enregistre les décisions prêtes. Générer crée uniquement des brouillons après confirmation.'] : ['Check extra lines to exclude them. One line must remain per group.', 'Edit the retained amount in the grid. Details opens the quality table for any line.', 'Usable units take the suggested status or A. Verify goes to Q, damaged and obsolete to R.', 'ERPNext shows historical positive balances at the same location. A dash indicates missing evidence.', 'A confirmed move removes the original historical balance. Select manual allocation or request a recount when uncertain.', 'Allocate the retained quantity across A, Q, R and 5K. Prepare keeps the selected row.', 'Save stores work in ERPNext. Validate saves ready groups. Generation creates drafts only.'];
++    const hints = fr ? ['Cochez les lignes à exclure. Elles restent visibles, barrées en rouge. Pour les doublons identiques, vous pouvez changer la ligne proposée.', 'Corrigez Retenue dans le tableau. Détail ouvre ou replie la répartition, y compris sur les lignes barrées.', 'Session affecte les utilisables au statut proposé, les quantités à vérifier à Q et les pièces endommagées ou obsolètes à R. Sans correspondance, les utilisables vont en A.', 'Dépliez Session, ERPNext, Choix ou Écart pour consulter les emplacements. Le relevé sélectionné est prioritaire. Chaque solde apparaît une fois. Un tiret indique une donnée absente ou un emplacement géré par une autre ligne physique.', 'Dépliez Choix pour saisir A, Q, R et 5K. Les totaux sont automatiques. Le total des doublons identiques reste fixe. Préparez les répartitions sur plusieurs emplacements.', 'Écart compare le choix au stock historique des emplacements modifiables. Un écart souligné sur un statut distant à 0 est indicatif. Seule une origine de déplacement confirmée autorise sa mise à zéro.', 'Un déplacement confirmé applique la différence du statut à son origine. Sans certitude, choisissez la ventilation manuelle ou demandez un recomptage dans le menu (…).', 'La somme A, Q, R et 5K doit égaler la quantité retenue. Préparer la décision conserve cette ligne et écarte les autres.', 'Enregistrer conserve le travail en cours dans ERPNext. Valider enregistre les décisions prêtes. Générer crée uniquement des brouillons après confirmation.'] : ['Check extra lines to exclude them. One line must remain per group.', 'Edit the retained amount in the grid. Details opens the quality table for any line.', 'Usable units take the suggested status or A. Verify goes to Q, damaged and obsolete to R.', 'Expand Choice to allocate A, Q, R, 5K. The total for identical duplicates is fixed. Prepare multi-location allocations. A location counted on another line is read-only. Variance compares editable locations. An underlined remote variance is informational only. Remote zeroes are applied only for a confirmed move.', 'A confirmed move applies the difference at the original location. Select manual allocation or request a recount when uncertain.', 'Allocate the retained quantity across A, Q, R and 5K. Prepare keeps the selected row.', 'Save stores work in ERPNext. Validate saves ready groups. Generation creates drafts only.'];
+     modal(tr('Review guide', 'Guide de la revue'), '<ol class="helpList">' + hints.map(a => '<li>' + a + '</li>').join('') + '</ol>');
+   }
+ 
+@@ -670,6 +870,8 @@
+     const v = views[tab] = defaults(tab);
+     v.page = Math.floor(r.g.i / v.size);
+     active = r;
++    active.expanded.clear();
++    $('#drawer').scrollTop=0;
+     redraw();
+     $('#r' + r.dom)?.scrollIntoView({
+       block: 'nearest'
+@@ -752,10 +954,10 @@
+   function moveWarning(groups) {
+     const moving = groups.map(g => keep(g)[0]).filter(r => matchType(r) === 'MOVED');
+     if (!moving.length) return '';
+-    const hint = tr('The original historical balance will be deducted at the source. Use the Moves filter to review before confirming.', 'Le solde historique sera déduit à l’origine. Utilisez le filtre Déplacements pour vérifier ces propositions avant de confirmer.');
++    const hint = tr('The selected origin will be adjusted to the retained balance for its status. Use the Moves filter to review before confirming.', 'Le solde de chaque origine sera ajusté à la quantité conservée pour son statut. Utilisez le filtre Déplacements pour vérifier ces propositions avant de confirmer.');
+     const examples = moving.slice(0, 4).map(r => {
+       const [wh, status, n] = r.stock[r.source];
+-      return '<li>' + esc(r.g.item) + ' · ' + esc(wh) + ' → ' + esc(r.g.wh) + ' · ' + num(n) + ' ' + esc(status) + '</li>';
++      return '<li>' + esc(r.g.item) + ' · ' + esc(wh) + ' → ' + esc(r.g.wh) + ' · ' + num(n) + ' ' + esc(status) + ' · ' + tr('Remaining at source ', 'Reste à l’origine ') + num(r.cells[wh][statuses.indexOf(status)]) + '</li>';
+     });
+     return '<div class="info warn"><strong>' + num(moving.length) + ' ' + tr('relocation(s)', 'déplacement(s)') + '</strong><br>' + hint + '<ul>' + examples.join('') + '</ul>' + (moving.length > 4 ? '…' : '') + '</div>';
+   }
+@@ -836,7 +1038,7 @@
+       } = previewData,
+       edits = selected.filter(x => mod(x.r)).length;
+     const heading = generated ? tr('Drafts created', 'Brouillons créés') : final ? tr('Confirm generation', 'Confirmer la génération') : tr('Count session preview', 'Aperçu des comptages');
+-    const msg = generated ? tr('No stock posted.', 'Aucun mouvement de stock créé.') : final ? tr('Drafts only. Detail lines and confirmed moves', 'Brouillons uniquement. Lignes de détail et déplacements confirmés') + ' · ' + proposal.details + ' / ' + proposal.moves + ' · ' + esc(proposal.target_date) : tr('Provisional selection, before stock roll-forward.', 'Sélection provisoire avant actualisation du stock.');
++    const msg = generated ? tr('No stock posted.', 'Aucun mouvement de stock créé.') : final ? tr('Drafts only. Detail lines and confirmed moves', 'Brouillons uniquement. Lignes de détail et déplacements confirmés') + ' · ' + proposal.details + ' / ' + proposal.moves + ' · ' + esc(proposal.target_date) + ' · ' + statuses.map(k => k + ' ' + num(proposal.by_status[k])).join(' / ') : tr('Provisional selection, before stock roll-forward.', 'Sélection provisoire avant actualisation du stock.');
+     let note = waiting ? tr(' Unresolved groups left out of this preview · ', ' Groupes en attente hors aperçu · ') + num(waiting) : '';
+     let body = '<div class="muted">' + esc(campaign) + '</div>' + stats([[tr('Source sessions', 'Sessions sources'), sessions.length], [tr('Retained lines', 'Lignes retenues'), selected.length], [tr('Excluded lines', 'Lignes exclues'), skipped]]) + '<div class="info ' + (valid() ? 'green' : 'warn') + '">' + msg + note + '</div><div class="row apart"><h3>' + tr('Breakdown by session', 'Détail par session') + '</h3><span class="small muted">' + num(edits) + units(edits, tr(' modified line', ' ligne modifiée'), tr(' modified lines', ' lignes modifiées')) + '</span></div><input type="search" id="psearch" value="' + esc(previewQuery) + '" placeholder="' + tr('Find a session or item', 'Rechercher une session ou un article') + '"><div id="pgrid" class="note"></div>';
+     let action = generated ? '' : final ? btn('confirm', tr('Create drafts', 'Créer les brouillons'), 'blue', 'send') : valid() && payload.can_generate ? btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), 'blue', 'send') : '';
+@@ -857,7 +1059,7 @@
+       i
+     }) => s.toUpperCase().includes(q) || generated && draftId(i).includes(q) || items.some(({
+       g
+-    }) => g.item.toUpperCase().includes(q) || g.wh.toUpperCase().includes(q)));
++    }) => g.item.toUpperCase().includes(q) || g.locations.some(w => w.toUpperCase().includes(q))));
+     let max = Math.max(1, Math.ceil(group.length / 8));
+     previewPage = Math.max(0, Math.min(previewPage, max - 1));
+     let list = group.slice(previewPage * 8, previewPage * 8 + 8);
+@@ -865,15 +1067,23 @@
+       s,
+       items,
+       i
+-    }) => '<tr>' + (generated ? '<td>' + esc(draftId(i)) + '</td>' : '') + '<td>' + btn('see:' + i, esc(s), 'cellink') + '</td><td>' + num(items.length) + '</td><td>' + items.filter(x => mod(x.r)).length + '</td><td>' + new Set(items.map(x => x.g.wh)).size + '</td><td>' + btn('see:' + i, '', 'iconbare tiny', 'right', false, tr('Open session', 'Ouvrir la session') + ' ' + s) + '</td></tr>').join('')) + '<div class="row apart"><span class="muted small">' + num(group.length) + ' sessions</span><div class="pages">' + btn('pprev', '', 'icon', 'left', previewPage === 0, tr('Previous', 'Précédent')) + (previewPage + 1) + ' / ' + max + btn('pnext', '', 'icon', 'right', previewPage + 1 >= max, tr('Next', 'Suivant')) + '</div></div>';
++    }) => '<tr>' + (generated ? '<td>' + esc(draftId(i)) + '</td>' : '') + '<td>' + btn('see:' + i, esc(s), 'cellink') + '</td><td>' + num(items.length) + '</td><td>' + items.filter(x => mod(x.r)).length + '</td><td>' + new Set(items.flatMap(({g,r}) => g.writable.filter(w => appliedStatuses(r,w).length))).size + '</td><td>' + btn('see:' + i, '', 'iconbare tiny', 'right', false, tr('Open session', 'Ouvrir la session') + ' ' + s) + '</td></tr>').join('')) + '<div class="row apart"><span class="muted small">' + num(group.length) + ' sessions</span><div class="pages">' + btn('pprev', '', 'icon', 'left', previewPage === 0, tr('Previous', 'Précédent')) + (previewPage + 1) + ' / ' + max + btn('pnext', '', 'icon', 'right', previewPage + 1 >= max, tr('Next', 'Suivant')) + '</div></div>';
+   }
+ 
+   function previewSession(i) {
+     const [s, items] = previewData.sessions[i];
+-    modal(esc((generated ? draftId(i) + ' · ' : '') + s), '<p class="muted">' + num(items.length) + units(items.length, tr(' retained line', ' ligne retenue'), tr(' retained lines', ' lignes retenues')) + '</p><br>' + table([tr('Item', 'Article'), tr('Location', 'Emplacement'), ...statuses, 'Total', ''], items.map(({
+-      r,
+-      g
+-    }, idx) => '<tr class="' + (mod(r) ? 'changed' : '') + '"><td>' + esc(g.item) + '</td><td>' + esc(loc(g)) + '</td>' + r.q.map(x => '<td>' + num(x) + '</td>').join('') + '<td><b>' + num(sum(r.q)) + '</b></td><td>' + btn('previewDetail:' + i + ':' + idx, tr('Details', 'Détail'), 'mini', 'pane') + '</td></tr>').join('')), btn('back', tr('Back to preview', 'Retour à l’aperçu'), '', 'left'), true);
++    const body = items.map(({g,r},idx) => g.writable.map(w => {
++      const applied = appliedStatuses(r, w);
++      if (!applied.length) return '';
++      const fields = statuses.map((status,k) =>
++        '<td>'+ (applied.includes(status) ? num(r.cells[w][k]) : '—') + '</td>').join('');
++      return '<tr><td>'+esc(g.item)+'</td><td>'+esc(w)+'</td>'+fields+
++        '<td><b>'+num(sum(r.cells[w]))+'</b></td><td>'+
++        btn('previewDetail:'+i+':'+idx,tr('Details','Détail'),'mini','pane')+'</td></tr>';
++    }).join('')).join('');
++    modal(esc((generated ? draftId(i)+' · ' : '')+s),
++      table([tr('Item','Article'),tr('Location','Emplacement'),...statuses,'Total',''],body),
++      btn('back',tr('Back to preview','Retour à l’aperçu'),'','left'),true);
+   }
+ 
+   function action(cmd) {
+@@ -941,12 +1151,28 @@
+     if (op === 'detail') {
+       if (active === g.rows[j]) return closeDetail();
+       active = g.rows[j];
++      active.expanded.clear();
++      $('#drawer').scrollTop = 0;
+       chosen = i;
+       refreshList();
+       const a = $('#drawer');
+       if (a.getBoundingClientRect().top < 0 || a.getBoundingClientRect().bottom > innerHeight - 65) a.scrollIntoView({
+         block: 'nearest'
+       });
++      return;
++    }
++    if(op==='expand'&&active){
++      const sections=active.expanded;
++      if(sections.has(x))sections.delete(x);else sections.add(x);
++      paintTable(active);
++      const button=$('[data-act="expand:'+x+'"]');
++      button.focus({preventScroll:true});
++      if(sections.has(x)){
++        const drawer=$('#drawer'),row=button.closest('tr'),kids=$('#children-'+x);
++        const bounds=drawer.getBoundingClientRect(),rect=kids.getBoundingClientRect();
++        if(rect.bottom>bounds.bottom||row.getBoundingClientRect().top<bounds.top+43)
++          drawer.scrollTop+=row.getBoundingClientRect().top-bounds.top-43;
++      }
+       return;
+     }
+     if (op === 'fold') return closeDetail();
+@@ -978,6 +1204,8 @@
+     if (op === 'reopen') {
+       g.done = false;
+       active = g.rows[j];
++      active.expanded.clear();
++      $('#drawer').scrollTop = 0;
+       commit(false);
+       return;
+     }
+@@ -1011,7 +1239,7 @@
+     }
+     if (op === 'restoreQty') {
+       if (dlg.open) dlg.close();
+-      r.q = projection(r, r.source);
++      resetCells(r);
+       r.qty = r.count;
+       r.edited = true;
+       r.prepared = false;
+@@ -1041,18 +1269,27 @@
+       r = tabs[tab][i].rows[j];
+     } else r = active;
+     if (!r || r.off || r.g.done || r.g.recount || generated) return;
+-    el.classList.toggle('wrong', !Number.isFinite(value));
+-    el.setAttribute('aria-invalid', String(!Number.isFinite(value)));
+-    if (!Number.isFinite(value)) {
+-      if (active) refreshSide();
+-      return;
+-    }
+-    if (quality !== undefined) {
+-      if (value !== r.q[+quality]) {
+-        r.q[+quality] = value;
++    const empty=quality!==undefined&&!el.value.trim();
++    const invalid=!empty&&!Number.isFinite(value);
++    el.classList.toggle('wrong',invalid);
++    el.setAttribute('aria-invalid',String(invalid));
++    if(invalid){if(active)refreshSide();return}
++    if(quality!==undefined){
++      if(!canEdit(r)||!r.expanded.has('choice'))return;
++      const w=r.g.locations[Number(el.dataset.loc)],n=empty?0:value;
++      if(!r.g.writable.includes(w))return;
++      if(r.cells[w][+quality]!==n){
++        r.cells[w][+quality]=n;
++        r.q=totals(Object.values(r.cells));
++        if(r.g.t!==0)r.qty=sum(r.q);
++        const retained=$('#r'+r.dom+' .end.num'),input=retained?.querySelector('[data-total]');
++        if(input){
++          input.value=field(r.qty);
++          input.classList.toggle('edited',r.qty!==r.count);
++        }else if(retained)retained.textContent=num(r.qty);
+         updated(r);
+       }
+-    } else {
++    }else{
+       if (value !== r.qty) {
+         r.qty = value;
+         el.classList.toggle('edited', r.qty !== r.count);
+@@ -1093,7 +1330,7 @@
+       el.value = el.dataset.old;
+       assignInput(el);
+       toast(tr('Invalid number. Previous value restored.', 'Quantité invalide. Valeur précédente rétablie.'));
+-    } else el.value = field(decimal(el.value));
++    } else el.value = el.dataset.quality !== undefined && !el.value.trim() ? '0' : field(decimal(el.value));
+   });
+   document.addEventListener('change', e => {
+     const el = e.target,
+@@ -1104,8 +1341,12 @@
+       return;
+     }
+     if (el.id === 'origin' && active) {
++      if (changedAllocation(active) && !window.confirm(tr("Reset this allocation?", "Recalculer la répartition pour cette origine ?"))) {
++        el.value = active.source === null ? '' : String(active.source);
++        return;
++      }
+       active.source = el.value === '' ? null : Number(el.value);
+-      active.q = projection(active, active.source);
++      resetCells(active);
+       updated(active);
+       refreshList();
+       return;
+@@ -1152,6 +1393,8 @@
+     }
+   });
+   document.addEventListener('click', e => {
++    const row = e.target.closest('tr[data-section]');
++    if (row && !e.target.closest('button')) return action('expand:' + row.dataset.section);
+     const b = e.target.closest('button[data-act]');
+     if (b && !b.disabled) action(b.dataset.act);
+   });
+--- /dev/null
++++ b/inventory_campaign/tests/test_quality_drafts.py
+@@ -0,0 +1,229 @@
++"""Exercise the real draft builder and stock conversion with an in-memory Frappe adapter."""
++import importlib.util
++import json
++import sys
++import unittest
++from contextlib import contextmanager
++from pathlib import Path
++from types import ModuleType, SimpleNamespace
++from unittest.mock import patch
++
++from inventory_campaign.tests.test_count_review import confirmed, line, stock
++from inventory_campaign.tests.test_quality_review import cell_row
++from inventory_campaign.utils.count_review import Review, history
++
++
++ROOT = Path(__file__).resolve().parents[1]
++DT = "inventory_campaign.inventory_campaign.doctype."
++TODAY = "2026-07-09"
++
++
++def read_module(relative_path):
++    spec = importlib.util.spec_from_file_location("review_test", ROOT / relative_path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++class Draft:
++    def __init__(self, db):
++        self.db = db
++        self.docstatus = 0
++        self.inventory_count_warehouses = []
++        self.table_uawl = []
++
++    def append(self, field, values):
++        getattr(self, field).append(values)
++
++    def insert(self):
++        self.name = f"ICS-{len(self.db) + 1}"
++        self.db.append(self)
++
++
++@contextmanager
++def adapter():
++    frappe = ModuleType("frappe")
++    frappe.whitelist = lambda **kw: lambda fn: fn
++    frappe.parse_json, frappe.as_json = json.loads, json.dumps
++    frappe.session = SimpleNamespace(user="Reviewer")
++    frappe.utils = ModuleType("frappe.utils")
++    frappe.utils.nowdate = frappe.utils.now = lambda: TODAY
++    frappe.utils.getdate = frappe.utils.escape_html = str
++    frappe.utils.flt = lambda n: float(n or 0)
++    frappe.model = ModuleType("frappe.model")
++    frappe.model.document = ModuleType("frappe.model.document")
++    frappe.model.document.Document = object
++    frappe.documents, frappe.stock = [], []
++    frappe.allowed = {"P", "W"}
++    frappe.statuses = {"A", "Q", "R", "5K"}
++
++    def throw(msg, *args):
++        raise ValueError(msg)
++
++    def new_doc(doctype):
++        if doctype != "Inventory Count Session":
++            raise AssertionError(doctype)
++        return Draft(frappe.documents)
++
++    def allowed(doctype, filters, **kwargs):
++        pool = {"Warehouse": frappe.allowed, "Quality Status": frappe.statuses}[doctype]
++        return pool.intersection(filters["name"][1])
++
++    frappe.new_doc, frappe.throw = new_doc, throw
++    frappe.get_list = frappe.get_all = allowed
++    count = ModuleType(DT + "inventory_count_session.inventory_count_session")
++    count._query_inventory_snapshot = lambda **kwargs: frappe.stock
++    modules = {m.__name__: m for m in (frappe, frappe.utils, frappe.model, frappe.model.document, count)}
++    with patch.dict(sys.modules, modules):
++        session = read_module("inventory_campaign/doctype/inventory_session/inventory_session.py")
++        sys.modules[DT + "inventory_session.inventory_session"] = session
++        worker = read_module("api/review_drafts.py")
++        api = read_module("api/count_review.py")
++        yield frappe, worker, api
++
++
++def selected():
++    raw = [line("one", quantities=(8, 0, 0, 0), stock=[stock("W", "A", 4), stock("P", "5K", 8)])]
++    raw[0]["uom"] = "PC"
++    review = Review("C", raw, set())
++    decision = cell_row("one", {"W": [5, 0, 0, 0], "P": [0, 0, 0, 3]}, 0, prepared=True)
++    review.apply({"one": confirmed(decision)}, "Reviewer", TODAY)
++    return review
++
++
++class TestDraftGeneration(unittest.TestCase):
++    def setUp(self):
++        ctx = adapter()
++        self.frappe, self.worker, self.api = ctx.__enter__()
++        self.addCleanup(ctx.__exit__, None, None, None)
++        self.parent = SimpleNamespace(name="C", company="Marsavco", branch="TEST")
++        self.review = selected()
++        self.frappe.stock.extend(dict(item_code="X", warehouse=w, quality_status=s, stock_balance=n,
++                                      stock_uom="PC", ct_conversion_factor=2)
++                                 for w, s, n in [("W", "A", 10), ("P", "5K", 20), ("P", "R", 30)])
++
++    def generate(self):
++        return self.worker.create_drafts(self.parent, self.review, TODAY, lambda *args, **kw: None)
++
++    def test_partial_move_stock_roll_forward_and_evidence(self):
++        self.assertEqual(self.api._summary(self.review)["by_status"], {"A": 1, "Q": 0, "R": 0, "5K": 1})
++        self.assertEqual(self.generate(), {"S1": "ICS-1"})
++        doc, = self.frappe.documents
++        self.assertEqual((doc.docstatus, doc.source_inventory_session), (0, "S1"))
++        self.assertEqual(doc.inventory_count_warehouses, [{"warehouse": "P"}, {"warehouse": "W"}])
++        self.assertEqual({(d["warehouse"], d["quality_status"]): d["physical_count"] for d in doc.table_uawl},
++                         {("W", "A"): 5.5, ("P", "5K"): 7.5})
++        for d in doc.table_uawl:
++            proof = json.loads(d["source_inventory_json"])
++            self.assertEqual(proof["transfer_mode"], "campaign_review")
++            source, = proof["sources"]
++            self.assertEqual(source["quality_status"], d["quality_status"])
++            self.assertEqual(source["warehouse_distribution"][d["quality_status"]], source["qty"])
++            self.assertEqual(source["snapshot_row_id"], "one")
++        ids, keys = history(doc.table_uawl)
++        self.assertEqual(ids, {"one"})
++        self.assertEqual(keys, {("X", "W", "A"), ("X", "P", "5K")})
++
++    def test_negative_roll_forward_requires_recount(self):
++        self.frappe.stock[1]["stock_balance"] = 1
++        self.generate()
++        detail = next(d for d in self.frappe.documents[0].table_uawl if d["warehouse"] == "P")
++        self.assertEqual(detail["negative_stock"], 1)
++        self.assertTrue(json.loads(detail["source_inventory_json"])["roll_forward"]["recount_required"])
++
++    def test_denied_warehouse_or_missing_quality_status_prevents_insert(self):
++        self.frappe.allowed.remove("P")
++        with self.assertRaisesRegex(ValueError, "emplacements"):
++            self.generate()
++        self.frappe.allowed.add("P")
++        self.frappe.statuses.remove("5K")
++        with self.assertRaisesRegex(ValueError, "Statut qualité"):
++            self.generate()
++        self.assertFalse(self.frappe.documents)
++
++    def test_duplicate_current_balance_and_wrong_uom_stop_insert(self):
++        self.frappe.stock.append(self.frappe.stock[0])
++        with self.assertRaisesRegex(ValueError, "Plusieurs soldes"):
++            self.generate()
++        self.frappe.stock.pop()
++        self.frappe.stock[0]["stock_uom"] = "KG"
++        with self.assertRaisesRegex(ValueError, "unité"):
++            self.generate()
++        self.assertFalse(self.frappe.documents)
++
++    def test_stale_revision_and_legacy_post_are_refused(self):
++        self.api._load = lambda *args, **kwargs: (self.parent, self.review)
++        with self.assertRaisesRegex(ValueError, "changé"):
++            self.api.save_review("C", "old", {})
++        old = self.review.records["one"]["input"][:8]
++        with self.assertRaisesRegex(ValueError, "répartition"):
++            self.api.save_review("C", self.review.revision(), {"one": confirmed(old)})
++
++    def test_load_query_filters_history_before_grouping(self):
++        # Execute the read queries against a tiny local database. Only the
++        # placeholder syntax and MariaDB JSON functions are adapted for SQLite.
++        import sqlite3
++
++        db = sqlite3.connect(":memory:")
++        self.addCleanup(db.close)
++        db.row_factory = sqlite3.Row
++        db.create_function("JSON_UNQUOTE", 1, lambda v: v)
++        db.create_function("JSON_EXTRACT", 2, lambda v, p: json.loads(v or "{}").get(p[2:]))
++        db.executescript("""
++            CREATE TABLE `tabInventory Session`(name,campaign,docstatus,operator_name,operator_user,
++                inventory_agent,server_ack_at,submitted_at,closed_at,creation);
++            CREATE TABLE `tabInventory Session Item`(name,parent,parenttype,parentfield,docstatus,
++                item_code,item_name,location_warehouse,uom,qty_usable,qty_damaged,qty_to_verify,
++                qty_obsolete,last_scanned_at,system_stock_json,custom_review_decision_json);
++            CREATE TABLE `tabInventory Count Session`(name,inventory_campaign,docstatus);
++            CREATE TABLE `tabInventory Count Session Detail`(parent,parenttype,parentfield,idx,
++                item_code,warehouse,quality_status,source_inventory_json);
++            INSERT INTO `tabInventory Session` VALUES ('S1','C',1,NULL,NULL,NULL,NULL,NULL,NULL,'2026-07-01');
++            INSERT INTO `tabInventory Count Session` VALUES ('D','C',0),('S','C',1),('V','C',2);
++        """)
++        insert = """INSERT INTO `tabInventory Session Item` VALUES
++            (?,'S1','Inventory Session','items',1,'X','Test',?,'PC',1,0,0,0,NULL,?,?)"""
++        evidence = [stock(w) for w in ["D", "S", "Z", "B", "H", "P", "V"]]
++        for rid, wh, phase in [("generated", "Z", "Generated"), ("corrected", "H", "Corrected"),
++                               ("excluded", "B", "Excluded"), ("alsoZ", "Z", None),
++                               ("reserved", "X1", None), ("dup", "X2", None),
++                               ("draft", "D", None), ("submitted", "S", None),
++                               ("cancelled", "V", None), ("open", "W", None)]:
++            rec = {"review_status": phase}
++            if rid == "generated":
++                rec["warehouses"] = [{"warehouse": "P", "applied_statuses": ["Q"]}]
++            db.execute(insert, (rid, wh, json.dumps(evidence), json.dumps(rec) if phase else None))
++        source = {"sources": [{"row_id": "reserved", "duplicate_row_ids": ["dup"]}]}
++        for wh in ("D", "S", "V"):
++            db.execute("""INSERT INTO `tabInventory Count Session Detail` VALUES
++                (?,'Inventory Count Session','table_uawl',1,'X',?,'A',?)""",
++                       (wh, wh, json.dumps(source if wh == "D" else {})))
++
++        class Row(dict):
++            __getattr__ = dict.__getitem__
++
++        def select(query, args, as_dict):
++            self.assertTrue(as_dict)
++            if isinstance(args, dict):
++                names = args["reserved"]
++                query = query.replace("%(campaign)s", "?").replace("%(reserved)s", "(" + ",".join("?" * len(names)) + ")")
++                args = (args["campaign"], *names)
++            return [Row(r) for r in db.execute(query.replace("%s", "?"), args)]
++
++        self.frappe.db = SimpleNamespace(sql=select)
++        self.parent.docstatus = 0
++        self.parent.check_permission = lambda perm: None
++        self.frappe.get_doc = lambda *args: self.parent
++        self.frappe.has_permission = lambda *args, **kw: True
++        self.frappe.get_list = lambda *args, **kw: ["S1", "D", "S"]
++        payload = self.api.load_review("C")
++        self.assertEqual(set(payload["positions"]), {"open", "cancelled"})
++        self.assertEqual([row[0] for row in payload["positions"]["open"]], ["V", "W"])
++        self.assertEqual([len(tab) for tab in payload["data"]], [0, 0, 2])
++
++
++    def test_direct_bulk_approval_cannot_skip_multi_warehouse_confirmation(self):
++        self.api._load = lambda *args, **kwargs: (self.parent, self.review)
++        unprepared = cell_row("one", {"W": [5, 0, 0, 0], "P": [0, 0, 0, 3]}, 0)
++        with self.assertRaisesRegex(ValueError, "Préparez la répartition"):
++            self.api.save_review("C", self.review.revision(), {"one": confirmed(unprepared)})
+--- /dev/null
++++ b/inventory_campaign/tests/test_quality_review.py
+@@ -0,0 +1,165 @@
++"""Offline regression tests for the 0.2 warehouse/status contract."""
++import json
++import unittest
++from copy import deepcopy
++
++from inventory_campaign.tests.test_count_review import choice, confirmed, line, stock
++from inventory_campaign.utils.count_review import FIELD, Review, history
++
++
++def cell_row(rid, values, origin=-1, *, off=False, prepared=False):
++    totals = [round(sum(col), 6) for col in zip(*values.values(), strict=True)]
++    return [rid, off, round(sum(totals), 6), totals, origin, prepared, False, "", list(
++        [wh, amounts] for wh, amounts in values.items()
++    )]
++
++
++Z = [0, 0, 0, 0]
++
++
++class TestQualityReview(unittest.TestCase):
++    def setUp(self):
++        self.raw = [
++            line("one", stock=[stock("W", "A", 2), stock("P", "Q", 5)]),
++            line("two", "S2", quantities=(7, 0, 0, 0),
++                 stock=[stock("W", "A", 2), stock("P", "Q", 6),
++                        {"location_warehouse": "R2", "quality_status": "R", "actual_qty": 1}]),
++        ]
++        self.rows = [
++            cell_row("one", {"P": [0, 2, 0, 0], "W": [1, 0, 0, 1], "R2": [0, 0, 1, 0]}, 0),
++            cell_row("two", {"W": [7, 0, 0, 0], "R2": Z, "P": Z}, off=True),
++        ]
++
++    def save(self):
++        review = Review("C", self.raw, set())
++        records, _ = review.apply({"one": confirmed(*self.rows)}, "u", "t")
++        return review, records
++
++    def test_union_by_status_and_priority(self):
++        review, records = self.save()
++        self.assertEqual([len(t) for t in review.data], [0, 1, 0])
++        chosen = records["one"]
++        self.assertEqual(chosen["system_distribution"], {"A": 2, "Q": 5, "R": 1, "5K": 0})
++        self.assertEqual(chosen["final_distribution"], {"A": 1, "Q": 2, "R": 1, "5K": 1})
++        self.assertEqual(records["two"]["system_distribution"]["Q"], 6)
++        self.assertEqual(records["two"]["decision"], "Exclude")
++        self.assertEqual(records["two"]["final_distribution"], None)
++        self.assertEqual(chosen["warehouses"][1]["snapshot_row_ids"]["R"], "two")
++        self.assertEqual(chosen["warehouses"][0]["difference"]["Q"], -3)
++        self.assertEqual(self.raw[0]["qty_usable"], 5)
++
++    def test_partial_move_grouped_by_retained_session(self):
++        review, _ = self.save()
++        plan = review.plan()
++        self.assertEqual(list(plan), ["S1"])
++        self.assertEqual({x["key"]: (x["before"], x["after"]) for x in plan["S1"]}, {
++            ("X", "W", "A"): (2, 1), ("X", "W", "5K"): (0, 1),
++            ("X", "P", "Q"): (5, 2), ("X", "R2", "R"): (1, 1),
++        })
++        self.assertTrue(all(x["others"] == ["two"] for x in plan["S1"]))
++
++    def test_zero_does_not_clear_unselected_distant_balances(self):
++        self.rows[0] = cell_row("one", {"P": Z, "W": [5, 0, 0, 0], "R2": Z})
++        review, _ = self.save()
++        self.assertEqual([d["key"] for d in review.plan()["S1"]], [("X", "W", "A")])
++        self.rows[0][4] = 0
++        review, _ = self.save()
++        self.assertEqual({d["key"] for d in review.plan()["S1"]}, {("X", "W", "A"), ("X", "P", "Q")})
++
++    def test_restore_and_detect_changed_snapshot(self):
++        review, records = self.save()
++        for r in self.raw:
++            r[FIELD] = json.dumps(records[r["row_id"]])
++        again = Review("C", self.raw, set())
++        self.assertEqual(review.revision(), again.revision())
++        self.assertEqual(again.plan(), review.plan())
++        self.raw[1]["system_stock_json"] = json.dumps([stock("W", "R", 7)])
++        self.assertFalse(Review("C", self.raw, set()).states)
++
++    def test_reject_hidden_or_duplicated_locations_and_wrong_totals(self):
++        for action in ("missing", "extra", "other", "duplicate", "sum", "negative", "unknown", "nan"):
++            bad = deepcopy(self.rows)
++            cells = bad[0][8]
++            if action == "missing":
++                cells.pop()
++            elif action == "extra":
++                cells.append(["HIDDEN", Z])
++            elif action == "other":
++                cells[1][0] = "HIDDEN"
++            elif action == "duplicate":
++                cells[1][0] = cells[0][0]
++            elif action == "sum":
++                cells[0][1] = [3, 0, 0, 0]
++            elif action == "negative":
++                cells[1][1][0] = -1
++            elif action == "unknown":
++                cells[0][1].append(0)
++            elif action == "nan":
++                cells[0][1][0] = "NaN"
++            with self.subTest(action=action), self.assertRaises(ValueError):
++                Review("C", self.raw, set()).apply({"one": confirmed(*bad)}, "u", "t")
++
++    def test_protect_prior_targets_and_cross_group_counts(self):
++        hidden = {("X", "P", "Q")}
++        review = Review("C", self.raw + [line("old", place="P"), line("own", place="R2")], hidden)
++        self.assertNotIn("old", review.raw)
++        self.assertEqual([(x[0], x[1]) for x in review.positions["one"]],
++                         [("R2", "physical"), ("W", "local")])
++        with self.assertRaises(ValueError):
++            review.apply({"one": confirmed(*self.rows)}, "u", "t")
++
++    def test_same_remote_key_rejected(self):
++        raw = [line("a", place="A", stock=[stock("P")]), line("b", place="B", stock=[stock("P")])]
++        changes = {r["row_id"]: confirmed(cell_row(r["row_id"],
++                   {r["warehouse"]: Z, "P": [0, 0, 0, 5]})) for r in raw}
++        with self.assertRaisesRegex(ValueError, "déjà attribué"):
++            Review("C", raw, set()).apply(changes, "u", "t")
++
++    def test_distinct_statuses_per_location(self):
++        raw = [line("a", place="A", stock=[stock("P")]), line("b", place="B", stock=[stock("P")])]
++        review = Review("C", raw, set())
++        review.apply({"a": confirmed(cell_row("a", {"A": Z, "P": [0, 0, 0, 5]})),
++                      "b": confirmed(cell_row("b", {"B": Z, "P": [0, 3, 0, 0]}))}, "u", "t")
++        self.assertEqual({x["key"] for x in review.plan()["S1"]}, {("X", "P", "Q"), ("X", "P", "5K")})
++
++    def test_read_v1_and_no_replay(self):
++        raw = [line("v1", stock=[stock("W"), stock("P", n=9)])]
++        old = Review("C", raw, set())
++        records, _ = old.apply({"v1": confirmed(choice("v1", origin=1))}, "u", "t")
++        raw[0][FIELD] = json.dumps(records["v1"])
++        self.assertEqual(Review("C", raw, set()).plan(), old.plan())
++        ids, targets = history([dict(item_code="X", warehouse="P", quality_status="Q",
++            source_inventory_json=json.dumps({"sources": [{"row_id": "v1", "duplicate_row_ids": ["lost"]}]}))])
++        self.assertEqual(ids, {"v1", "lost"})
++        self.assertNotIn("P", [x[0] for x in Review("C", raw, targets).positions["v1"]])
++
++    def test_recount_zero_and_fixed_total(self):
++        raw = [line("a"), line("b", "S2")]
++        bad = confirmed(cell_row("a", {"W": Z}), cell_row("b", {"W": [5, 0, 0, 0]}, off=True))
++        with self.assertRaisesRegex(ValueError,"bloquée"):
++            Review("C", raw, set()).apply({"a": bad}, "u", "t")
++        r = Review("C", raw[:1], set())
++        r.apply({"a": ["Recount", [bad[1][0]]]}, "u", "t")
++        with self.assertRaises(ValueError):
++            r.plan()
++        r.apply({"a": confirmed(bad[1][0])}, "u", "t")
++        self.assertEqual(r.plan()["S1"][0]["after"], 0)
++
++    def test_unknown_aggregated_stock_fails_closed(self):
++        with self.assertRaisesRegex(ValueError,"historique"):
++            Review("C", [line("bad", stock={"by_quality_status": {"A": 9}})], set())
++
++    def test_tampered_json_rejected(self):
++        _, records = self.save()
++        records["one"]["warehouses"][0]["choice"]["Q"] = 1000
++        for r in self.raw:
++            r[FIELD] = json.dumps(records[r["row_id"]])
++        with self.assertRaises(ValueError):
++            Review("C", self.raw, set()).plan()
++
++    def test_no_snapshot_means_unknown_variance(self):
++        review = Review("C", [line("a")], set())
++        records, _ = review.apply({"a": confirmed(cell_row("a", {"W": [5, 0, 0, 0]}))}, "u", "t")
++        self.assertIsNone(records["a"]["warehouses"][0]["difference"])
++        self.assertIsNone(records["a"]["system_distribution"])
++        self.assertEqual(review.plan()["S1"][0]["before"], 0)
+--- a/inventory_campaign/utils/count_review.py
++++ b/inventory_campaign/utils/count_review.py
+@@ -59,17 +59,19 @@
+     return ids, consumed
+ 
+ 
+-def snapshot(row, consumed, physical):
++def snapshot(row, consumed, physical, closed=None):
+     item, wh = row["item_code"], row["warehouse"]
+     entries = defaultdict(float)
+     for entry in parse_json(row["system_stock_json"], []):
+         check(isinstance(entry, dict), "Stock historique mal formé.")
+         place = (entry.get("warehouse") or entry.get("location_warehouse") or "").strip()
+-        status = (entry.get("status") or entry.get("quality_status") or "A").strip()
++        status = (entry.get("quality_status") or entry.get("status") or "A").strip()
+         n = qty(entry.get("qty") if entry.get("qty") is not None else entry.get("actual_qty"), stock=True)
+         if n <= 0:
+             continue
+         check(place and status in STATUSES, "Emplacement ou statut qualité historique inconnu.")
++        if closed and (item, place) in closed:
++            continue
+         entries[place, status] = round(entries[place, status] + n, 6)
+     result = []
+     for (place, status), n in sorted(entries.items()):
+@@ -97,11 +99,125 @@
+     return [i for i in options if line[4][i][0] == wh] or options
+ 
+ 
++def positions(groups, consumed):
++    """Evidence for the drawer. Other physical groups are visible, never writable here.
++
++    Do not append to line[4]: its order is part of the saved v1 origin index.
++    Each selected snapshot wins over repeated observations of the same balance.
++    """
++    blocked = {(item, wh) for item, wh, _ in consumed}
++    siblings = defaultdict(list)
++    physical = set()
++    for _, item, wh, lines in groups.values():
++        physical.add((item, wh))
++        siblings[item].extend((wh, line) for line in lines)
++    result = {}
++    for _, item, wh, lines in groups.values():
++        observations = defaultdict(set)
++        for place, line in siblings[item]:
++            observations[place].add(line[1])
++            for loc, *_ in line[4]:
++                if (item, loc) not in blocked:
++                    observations[loc].add(line[1])
++        for selected in lines:
++            seen = {}
++            order = [selected] + [line for line in lines if line is not selected]
++            order.extend(line for other, line in siblings[item] if other != wh)
++            for line in order:
++                for loc, status, amount, _ in line[4]:
++                    if (item, loc) not in blocked:
++                        seen.setdefault((loc, status), (amount, line[0]))
++            places = []
++            for loc in sorted(observations):
++                mode = "local" if loc == wh else "physical" if (item, loc) in physical else "stock"
++                values = [seen.get((loc, status), (0.0, None)) for status in STATUSES]
++                erp = [n for n, _ in values] if any(n for n, _ in values) else None
++                places.append([loc, mode, sorted(observations[loc]), erp,
++                               [rid for _, rid in values]])
++            result[selected[0]] = places
++    return result
++
++
++def _allocation(places, cells, totals):
++    """Accept only named warehouses from the server snapshot, never a client stock basis."""
++    check(isinstance(cells, list), "Répartition par emplacement manquante.")
++    editable = [w for w, mode, *_ in places if mode != "physical"]
++    check(len(cells) == len(editable), "Nombre d’emplacements incorrect.")
++    result = {}
++    for entry in cells:
++        check(isinstance(entry, list) and len(entry) == 2, "Emplacement invalide.")
++        name, amounts = entry
++        check(isinstance(name, str) and name in editable and name not in result,
++              "Emplacement inconnu, réservé ou répété.")
++        check(isinstance(amounts, list) and len(amounts) == 4, "Ventilation A, Q, R, 5K attendue.")
++        result[name] = [qty(n) for n in amounts]
++    check([round(sum(a[i] for a in result.values()), 6) for i in range(4)] == totals,
++          "Les totaux par statut ne correspondent pas aux emplacements.")
++    return {wh: result[wh] for wh in editable}
++
++
++def _warehouse_record(places, cells, record, resolved):
++    rows = []
++    system = [0.0] * 4
++    known = any(row[3] for row in places)
++    for wh, mode, sessions, erp, sources in places:
++        local = mode == "local"
++        old = erp or [0.0] * 4
++        if erp:
++            system = [round(n + m, 6) for n, m in zip(system, old, strict=True)]
++        proposed = cells.get(wh)
++        visible = record["corrected_qty"] is not None and record["session_distribution"] is not None
++        choice = proposed if visible else None
++        # A suggested 0 outside the physical count is NOT an order to clear stock.
++        # Only a confirmed MOVED origin authorises an outgoing remote leg.
++        applied = []
++        if resolved and proposed is not None:
++            for i, status in enumerate(STATUSES):
++                moved = (record["match_type"] == "MOVED" and record["matched_warehouse"] == wh
++                         and record["matched_status"] == status)
++                if proposed[i] or (local and old[i]) or moved:
++                    applied.append(status)
++        rows.append({
++            "warehouse": wh, "mode": mode, "observed_in": sessions,
++            "snapshot_row_ids": distribution(sources),
++            "session": record["session_distribution"] if local else None,
++            "erpnext": distribution(erp) if erp else None,
++            "choice": distribution(choice) if choice is not None else None,
++            "difference": distribution([round(n - old[i], 6) for i, n in enumerate(choice)])
++                          if choice is not None and known else None,
++            "applied_statuses": applied,
++        })
++    if resolved and not any(row["applied_statuses"] for row in rows):
++        next(row for row in rows if row["mode"] == "local")["applied_statuses"] = ["A"]
++    record["system_distribution"] = distribution(system) if known else None
++    record["system_basis"] = "SNAPSHOT" if known else "NO_POSITIVE_BALANCE_RECORDED"
++    record["warehouses"] = rows
++
++
++def components(record):
++    """Produce exactly one before/after pair per targeted warehouse and status."""
++    if record["version"] == 2:
++        for row in record["warehouses"]:
++            for status in row["applied_statuses"]:
++                yield (row["warehouse"], status, (row["erpnext"] or {}).get(status, 0),
++                       row["choice"][status], row["snapshot_row_ids"].get(status))
++        return
++    # Unmodified 0.1.0 decisions keep the accounting semantics they were saved with.
++    old = record["system_distribution"] or {}
++    new = record["final_distribution"]
++    keys = [s for s in STATUSES if new[s] or old.get(s)] or ["A"]
++    for status in keys:
++        yield record["location_warehouse"], status, old.get(status, 0), new[status], record["source_row_id"]
++    if record["match_type"] == "MOVED":
++        yield (record["matched_warehouse"], record["matched_status"], record["matched_qty"], 0,
++               record["source_row_id"])
++
++
+ class Review:
+     """Immutable source groups and editable state keyed by the first source row ID.
+ 
+     A state is [phase, rows]. A row is [id, excluded, qty, allocation, origin,
+-    prepared, edited, comment]. Origin is an index into a server-built snapshot.
++    prepared, edited, comment, optional [[warehouse, [A,Q,R,5K]], ...]]. Origin is an index into a server-built snapshot.
+     None = undecided, -1 = manual, nonnegative = exact or moved.
+     """
+     def __init__(self, campaign, rows, consumed):
+@@ -109,7 +225,11 @@
+         self.data = [[], [], []]
+         self.groups, self.states, self.records, self.raw = {}, {}, {}, {}
+         grouped = defaultdict(list)
++        self.consumed = set(consumed)
++        closed = {(item, place) for item, place, _ in consumed}
+         for row in rows:
++            if (row["item_code"], row["warehouse"]) in closed:
++                continue
+             grouped[row["item_code"], row["warehouse"]].append(row)
+             self.raw[row["row_id"]] = row
+         for (item, wh), group in sorted(grouped.items()):
+@@ -118,18 +238,27 @@
+             for row in group:
+                 original = [qty(row.get(key), empty=True) for key in FIELDS]
+                 lines.append([row["row_id"], row["inventory_session"], original,
+-                              str(row.get("counted_at") or ""), snapshot(row, consumed, grouped)])
++                              str(row.get("counted_at") or ""), snapshot(row, consumed, grouped, closed)])
+             tab = 2 if len(lines) == 1 else int(any(r[2] != lines[0][2] for r in lines))
+             key = first["row_id"]
+             self.data[tab].append([item, wh, first.get("item_name") or "", first.get("uom") or "", lines])
+             self.groups[key] = (tab, item, wh, lines)
+-            prior = [parse_json(row.get(FIELD), {}) for row in group]
++        self.positions = positions(self.groups, consumed)
++        for key, (tab, item, wh, lines) in self.groups.items():
++            prior = [parse_json(self.raw[line[0]].get(FIELD), {}) for line in lines]
+             # Changes in membership or in available origins invalidate the whole group.
+-            fingerprint = digest([tab, item, wh, lines])
++            fingerprint = self._fingerprint(key, prior[0].get("version", 1))
+             if all(p.get("fingerprint") == fingerprint for p in prior):
+                 self.states[key] = [prior[0]["phase"], [p["input"] for p in prior]]
+                 self.records.update({p["source_row_id"]: p for p in prior})
+-        self.base = digest([campaign, self.data, [(r["row_id"], str(r.get("historical_date"))) for r in rows]])
++        self.base = digest(["quality-v2", campaign, self.data, self.positions, [(r["row_id"], str(r.get("historical_date"))) for r in rows]])
++
++    def _fingerprint(self, key, version):
++        tab, item, wh, lines = self.groups[key]
++        basis = [tab, item, wh, lines]
++        if version == 2:
++            basis.append([self.positions[line[0]] for line in lines])
++        return digest(basis)
+ 
+     def revision(self):
+         return digest([self.base, self.records])
+@@ -140,7 +269,7 @@
+         self.states.update(changes)
+         if final:
+             check(self.groups and len(self.states) == len(self.groups), "La revue est incomplète.")
+-        used = set()
++        used, targets = set(), set()
+         updates, winners = {}, []
+         for key, state in self.states.items():
+             tab, item, wh, lines = self.groups[key]
+@@ -150,16 +279,21 @@
+             check(not final or validated, "Validez d’abord les trois onglets.")
+             check(isinstance(inputs, list) and len(inputs) == len(lines), "Groupe incomplet.")
+             keep = 0
+-            fingerprint = digest([tab, item, wh, lines])
++            check(all(isinstance(i, list) and len(i) in (8, 9) for i in inputs)
++                  and len({len(i) for i in inputs}) == 1, "Version de ventilation incohérente.")
++            version = 2 if len(inputs[0]) == 9 else 1
++            fingerprint = self._fingerprint(key, version)
+             for line, values in zip(lines, inputs, strict=True):
+                 rid, sid, original, stamp, stock = line
+-                name, off, amount, alloc, origin, prepared, edited, comment = values
++                name, off, amount, alloc, origin, prepared, edited, comment = values[:8]
+                 check(name == rid and all(type(v) is bool for v in (off, prepared, edited)),
+                       "Identifiant ou choix de ligne incorrect.")
+                 check(isinstance(comment, str) and len(comment) <= 240, "Commentaire trop long.")
+                 check(isinstance(alloc, list) and len(alloc) == 4, "Quatre quantités sont attendues.")
+                 count = round(sum(original), 6)
+                 amount, alloc = qty(amount), [qty(q) for q in alloc]
++                if version == 2:
++                    cells = _allocation(self.positions[rid], values[8], alloc)
+                 check(tab != 0 or count == amount, "Quantité bloquée pour les doublons identiques.")
+                 check(tab != 2 or not off, "Une ligne unique ne peut pas être exclue.")
+                 options = candidates(line, wh)
+@@ -184,7 +318,7 @@
+                               ("EXACT" if match[0] == wh else "MOVED") if match else
+                               "MANUAL" if options else "UNMATCHED_PHYSICAL")
+                 record = {
+-                    "version": 1, "campaign": self.campaign, "phase": phase, "fingerprint": fingerprint,
++                    "version": version, "campaign": self.campaign, "phase": phase, "fingerprint": fingerprint,
+                     "input": [rid, off, amount, alloc, origin, prepared, edited, comment],
+                     "review_type": TYPES[tab], "review_status": phase,
+                     "decision": "Exclude" if off else "Recount" if phase == "Recount" else "Keep" if resolved else None,
+@@ -199,6 +333,15 @@
+                     "comments": comment, "reviewed_by": user, "reviewed_at": timestamp,
+                     "inventory_count_session": None,
+                 }
++                if version == 2:
++                    record["input"].append([[w, a] for w, a in cells.items()])
++                    _warehouse_record(self.positions[rid], cells, record, resolved)
++                if resolved:
++                    for place, status, *_ in components(record):
++                        target = (item, place, status)
++                        check(target not in targets and target not in self.consumed,
++                              f"Stock déjà attribué ou traité pour {item} / {place} / {status}.")
++                        targets.add(target)
+                 if key in changes:
+                     updates[rid] = record
+                 else:
+@@ -213,28 +356,21 @@
+         return updates, winners
+ 
+     def plan(self):
+-        """One physical key per group, plus explicit outgoing legs of confirmed moves."""
++        """One draft per retained source session, no repeated stock keys."""
+         _, winners = self.apply({}, None, None, final=True)
+         sessions = defaultdict(list)
+         assigned = set()
+         for key, decision in winners:
+             sid, rid = decision["source_inventory_session"], decision["source_row_id"]
+             _, item, wh, lines = self.groups[key]
+-            old = decision["system_distribution"] or {}
+-            new = decision["final_distribution"]
+-            components = [(wh, k, old.get(k, 0), n) for k, n in new.items() if n or old.get(k)]
+-            if not components:
+-                components.append((wh, "A", 0, 0))
+-            if decision["match_type"] == "MOVED":
+-                components.append((decision["matched_warehouse"], decision["matched_status"],
+-                                   decision["matched_qty"], 0))
+-            for place, status, before, after in components:
++            for place, status, before, after, snapshot_id in components(decision):
+                 unique = (item, place, status)
+                 check(unique not in assigned, "Clé de stock utilisée deux fois.")
+                 assigned.add(unique)
+                 sessions[sid].append({
+                     "key": unique, "before": before, "after": after, "decision": decision,
+-                    "group": key, "others": [line[0] for line in lines if line[0] != rid],
++                    "group": key, "snapshot_id": snapshot_id, "others": [line[0] for line in lines if line[0] != rid],
+                     "date": self.raw[rid]["historical_date"], "uom": self.raw[rid].get("uom"),
++                    "snapshot_date": self.raw[snapshot_id]["historical_date"] if snapshot_id else None,
+                 })
+         return dict(sessions)

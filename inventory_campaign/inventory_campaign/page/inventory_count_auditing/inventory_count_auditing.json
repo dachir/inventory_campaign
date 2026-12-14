@@ -1,0 +1,26 @@
+{
+ "content": null,
+ "creation": "2026-12-14 16:30:42.367939",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-12-14 16:53:19.300122",
+ "modified_by": "Administrator",
+ "module": "Inventory Campaign",
+ "name": "inventory-count-auditing",
+ "owner": "Administrator",
+ "page_name": "inventory-count-auditing",
+ "roles": [
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "Stock Manager"
+  }
+ ],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "Inventory Count Auditing"
+}

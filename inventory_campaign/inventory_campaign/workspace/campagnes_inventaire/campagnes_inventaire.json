@@ -1,0 +1,251 @@
+{
+ "charts": [],
+ "content": "[{\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Campagnes d\u2019inventaire</b></span>\",\"col\":12}},{\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Campagnes en cours\",\"col\":3}},{\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Sessions soumises\",\"col\":3}},{\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Brouillons \u00e0 contr\u00f4ler\",\"col\":3}},{\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Nouvelle campagne\",\"col\":3}},{\"type\":\"spacer\",\"data\":{\"col\":12}},{\"type\":\"card\",\"data\":{\"card_name\":\"1. Setting\",\"col\":3}},{\"type\":\"card\",\"data\":{\"card_name\":\"2. Donn\u00e9es de base\",\"col\":3}},{\"type\":\"card\",\"data\":{\"card_name\":\"3. Traitement\",\"col\":3}},{\"type\":\"card\",\"data\":{\"card_name\":\"4. Rapport\",\"col\":3}},{\"type\":\"spacer\",\"data\":{\"col\":12}},{\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Suivi des op\u00e9rations</b></span>\",\"col\":12}},{\"type\":\"quick_list\",\"data\":{\"quick_list_name\":\"Sessions r\u00e9centes\",\"col\":6}},{\"type\":\"quick_list\",\"data\":{\"quick_list_name\":\"Comptages \u00e0 contr\u00f4ler\",\"col\":6}}]",
+ "creation": "2026-12-14 16:19:42.471177",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "hide_custom": 1,
+ "icon": "stock",
+ "idx": 0,
+ "is_hidden": 0,
+ "label": "Campagnes inventaire",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "1. Setting",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Param\u00e8tres de campagne",
+   "link_count": 0,
+   "link_to": "Inventory Campaign Settings",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Jetons d\u2019acc\u00e8s",
+   "link_count": 0,
+   "link_to": "Inventory Access Token",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Journal de s\u00e9curit\u00e9",
+   "link_count": 0,
+   "link_to": "Inventory Security Log",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "2. Donn\u00e9es de base",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Agents d\u2019inventaire",
+   "link_count": 0,
+   "link_to": "Inventory Agent",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Familles",
+   "link_count": 0,
+   "link_to": "Famille",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Sous-familles",
+   "link_count": 0,
+   "link_to": "Sous Famille",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Propri\u00e9t\u00e9s",
+   "link_count": 0,
+   "link_to": "Propriete",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Articles et caract\u00e9ristiques",
+   "link_count": 0,
+   "link_to": "Item",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Entrep\u00f4ts",
+   "link_count": 0,
+   "link_to": "Warehouse",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "3. Traitement",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Campagnes d\u2019inventaire",
+   "link_count": 0,
+   "link_to": "Inventory Campaign",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Sessions d\u2019inventaire",
+   "link_count": 0,
+   "link_to": "Inventory Session",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Inventory Count Auditing",
+   "link_count": 0,
+   "link_to": "inventory-count-auditing",
+   "link_type": "Page",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Comptages",
+   "link_count": 0,
+   "link_to": "Inventory Count Session",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "4. Rapport",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "Rapport des doublons",
+   "link_count": 0,
+   "link_to": "Inventory Cross-Session Duplicates",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 1,
+   "label": "\u00c9tiquettes code-barres",
+   "link_count": 0,
+   "link_to": "barcode_labels_a4",
+   "link_type": "Report",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-14 16:30:42.599663",
+ "modified_by": "Administrator",
+ "module": "Inventory Campaign",
+ "name": "Campagnes inventaire",
+ "number_cards": [],
+ "owner": "Administrator",
+ "public": 1,
+ "quick_lists": [
+  {
+   "document_type": "Inventory Session",
+   "label": "Sessions r\u00e9centes"
+  },
+  {
+   "document_type": "Inventory Count Session",
+   "label": "Comptages \u00e0 contr\u00f4ler",
+   "quick_list_filter": "{\"docstatus\": 0}"
+  }
+ ],
+ "roles": [],
+ "sequence_id": 30.0,
+ "shortcuts": [
+  {
+   "color": "Blue",
+   "format": "{} en cours",
+   "label": "Campagnes en cours",
+   "link_to": "Inventory Campaign",
+   "stats_filter": "{\"status\": \"Open\"}",
+   "type": "DocType"
+  },
+  {
+   "color": "Green",
+   "format": "{} soumises",
+   "label": "Sessions soumises",
+   "link_to": "Inventory Session",
+   "stats_filter": "{\"docstatus\": 1}",
+   "type": "DocType"
+  },
+  {
+   "color": "Orange",
+   "format": "{} brouillons",
+   "label": "Brouillons \u00e0 contr\u00f4ler",
+   "link_to": "Inventory Count Session",
+   "stats_filter": "{\"docstatus\": 0}",
+   "type": "DocType"
+  },
+  {
+   "color": "Blue",
+   "doc_view": "New",
+   "label": "Nouvelle campagne",
+   "link_to": "Inventory Campaign",
+   "type": "DocType"
+  }
+ ],
+ "title": "Campagnes inventaire"
+}
