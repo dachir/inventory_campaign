@@ -35,7 +35,6 @@ window.mountReview = function (payload, rpc, closeReview) {
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 11v6m0-10v.2"/>'
   };
   const icon = (k, cl = '') => k ? '<svg aria-hidden="true" class="' + cl + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + paths[k] + '</svg>' : '';
-  const brand = '<div class="mark"><svg viewBox="0 0 56 46" aria-hidden="true"><path fill="#0089cb" d="M1 2 29 14 37 18 43 15 55 18 43 20 34 30 19 36 4 45 17 31 24 29 32 22 13 17Z"/><path fill="#00549e" d="M6 10 27 19 32 22 16 20ZM13 20 28 23 22 26 17 25ZM4 45 19 32 32 28 37 26 27 34Z"/><path fill="#00b9da" d="m1 2 18 6 15 9-10-3Z"/></svg>MARSAVCO</div>';
   const esc = x => String(x).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   const sum = a => Math.round(a.reduce((x, y) => x + y, 0) * 1e6) / 1e6,
     keep = g => g.rows.filter(r => !r.off);
@@ -260,7 +259,8 @@ window.mountReview = function (payload, rpc, closeReview) {
   let revision = payload.revision,
     busy = false,
     pendingJob = false,
-    proposal = null;
+    proposal = null,
+    generationMode = 'session';
   const groupID = g => g.rows[0].id;
   const pack = g => [g.recount ? "Recount" : g.done ? "Validated" : "Pending", g.rows.map(r => [r.id, r.off, r.qty, r.q, r.source, r.prepared, r.edited, r.comment, g.writable.map(w => [w, r.cells[w]])])];
   const before = new Map();
@@ -349,7 +349,8 @@ window.mountReview = function (payload, rpc, closeReview) {
     return task(async () => {
       await persist();
       proposal = await rpc("preview_generation", {
-        revision
+        revision,
+        mode: generationMode
       });
       preview(true);
     });
@@ -392,7 +393,8 @@ window.mountReview = function (payload, rpc, closeReview) {
     return task(async () => {
       const result = await rpc("generate", {
         revision,
-        target_date: proposal.target_date
+        target_date: proposal.target_date,
+        mode: generationMode
       });
       pendingJob = true;
       jobStatus(tr("Queued", "Génération en attente"));
@@ -431,9 +433,9 @@ window.mountReview = function (payload, rpc, closeReview) {
     document.documentElement.lang = fr ? 'fr' : 'en';
     const n = filled(),
       status = !flat.length ? tag(tr('Nothing pending', 'Aucune ligne à traiter'), 'good') : generated ? tag(tr('Generated', 'Généré'), 'good', 'ok') : n === 3 ? tag(tr('Ready', 'Prêt'), 'good') : tag(tr('In review', 'En révision'));
-    $('#head').innerHTML = `<nav><div class="frame navwrap"><div class="row">${brand}<div class="row crumbs">${icon('right')} ${tr('Inventory Campaign', 'Campagne d’inventaire')} <span>/</span> <b>${esc(campaign)}</b></div></div><div class="row"><div class="lang">${btn('en', 'EN', fr ? '' : 'on')}${btn('fr', 'FR', fr ? 'on' : '')}</div>${btn('help', '', 'iconbare', 'help', false, tr('Review guide', 'Guide de la revue'))}${btn('exit', tr('Close', 'Fermer'), '', 'x')}</div></div></nav>
+    $('#head').innerHTML = `<nav><div class="frame navwrap"><div class="row"><div class="row crumbs">${tr('Inventory Campaign', 'Campagne d’inventaire')} <span>/</span> <b>${esc(campaign)}</b></div></div></div></nav>
  <div class="frame"><div class="titlebar"><div><div class="row"><h1>${tr('Inventory Count Auditing', 'Audit des comptages d’inventaire')}</h1>${status}</div><div class="row subtitle">${esc(campaign)} <span>·</span> ${esc(payload.branch || '')}</div></div>
- <div class="row"><span class="savedlabel" id="saveLabel">${dirty ? tr('Unsaved changes', 'Non enregistré') : saveMsg === 'saved' ? tr('Saved in ERPNext', 'Enregistré dans ERPNext') : ''}</span>${generated || payload.can_edit === false ? '' : btn('save', tr('Save', 'Enregistrer'), 'blue', 'save')}</div></div>
+ <div class="row head-actions"><span class="savedlabel" id="saveLabel">${dirty ? tr('Unsaved changes', 'Non enregistré') : saveMsg === 'saved' ? tr('Saved in ERPNext', 'Enregistré dans ERPNext') : ''}</span>${generated || payload.can_edit === false ? '' : `<fieldset class="generation-mode"><legend>${tr('Generation', 'Génération')}</legend><label><input type="radio" name="generation-mode" value="session" ${generationMode === 'session' ? 'checked' : ''} ${!payload.can_generate ? 'disabled' : ''}> ${tr('By session', 'Par session')}</label><label><input type="radio" name="generation-mode" value="tab" ${generationMode === 'tab' ? 'checked' : ''} ${!payload.can_generate ? 'disabled' : ''}> ${tr('By tab', 'Par onglet')}</label></fieldset>` + btn('save', tr('Save', 'Enregistrer'), 'blue', 'save')}</div></div>
  <div class="tabs" role="tablist">${tabs.map((gs, i) => `<button role="tab" aria-selected="${i === tab}" class="${i === tab ? 'active' : ''}" data-act="tab:${i}">${icon(['copy', 'scale', 'box'][i])}<span>${names()[i]}</span><span class="count">${num(counts[i])}</span>${full(i) ? icon('ok', 'ok') : ''}</button>`).join('')}</div></div>`;
   }
 
@@ -441,7 +443,7 @@ window.mountReview = function (payload, rpc, closeReview) {
     const pending = flat.reduce((n, g) => n + (g.done ? 0 : g.rows.length), 0),
       n = filled(),
       ready = valid();
-    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + units(pending, tr(' line to review', ' ligne à vérifier'), tr(' lines to review', ' lignes à vérifier')) : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? btn('exit', tr('Close', 'Fermer'), 'blue', 'x') : btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate || payload.can_edit === false, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
+    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + units(pending, tr(' line to review', ' ligne à vérifier'), tr(' lines to review', ' lignes à vérifier')) : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? '' : btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate || payload.can_edit === false, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
   }
 
   function matches(g) {
@@ -512,8 +514,47 @@ window.mountReview = function (payload, rpc, closeReview) {
       filtered = v.wh || v.session || v.only || v.modified;
     const review = selectList('only', tr('Review', 'Validation'), [['pending', tr('Pending', 'En attente')], ['ready', tr('Ready', 'Prêt à valider')], ['done', tr('Validated', 'Validé')], ['block', tr('Review needed', 'À résoudre')], ['move', tr('Moves', 'Déplacements')], ['recount', tr('Recount', 'À recompter')]], v.only);
     return `<div class="tools"><div class="row hintwrap"><h2>${label}</h2>${done ? tag(num(done) + tr(' validated', (tab === 2 ? ' validée' : ' validé') + (done > 1 ? 's' : '')), 'good', 'check') : ''}${b || v.only === 'block' ? btn('blocked', v.only === 'block' ? tr('Show all', 'Tout afficher') : num(b) + tr(' to resolve', ' à résoudre'), 'alertBtn', 'info') : ''}</div>
- <div class="row side"><label class="search">${icon('search')}<input id="find" type="search" autocomplete="off" placeholder="${tr('Item, location, session', 'Article, lieu, session')}" value="${esc(v.search)}"></label>${btn('filters', tr('Filters', 'Filtres') + (filtered ? ' •' : ''), v.filters || filtered ? 'hasfilter' : '', 'filter')}</div></div>
+ <div class="row side"><label class="search">${icon('search')}<input id="find" type="search" autocomplete="off" placeholder="${tr('Item, location, session', 'Article, lieu, session')}" value="${esc(v.search)}"></label>${btn('filters', tr('Filters', 'Filtres') + (filtered ? ' •' : ''), v.filters || filtered ? 'hasfilter' : '', 'filter')}${btn('exportExcel', tr('Export Excel', 'Exporter Excel'), '', 'download')}</div></div>
  ${v.filters ? '<div class="filters">' + selectList('wh', tr('Location', 'Emplacement'), uniqueList(groups.flatMap(g => g.locations)), v.wh) + selectList('session', 'Session', uniqueList(groups.flatMap(g => g.rows.map(r => r.s))), v.session) + review + toggle + btn('clear', tr('Clear filters', 'Effacer les filtres'), 'textbtn', 'reset') + '</div>' : ''}`;
+  }
+
+  function exportRows() {
+    const header = [tr('Campaign', 'Campagne'), tr('Tab', 'Onglet'), tr('Item', 'Article'),
+      tr('Item name', 'Désignation'), tr('Location', 'Emplacement'), 'Session',
+      tr('Source row', 'Ligne source'), tr('Count date', 'Date du comptage'), tr('Unit', 'Unité'),
+      tr('Counted', 'Quantité comptée'), tr('Retained', 'Quantité retenue'),
+      tr('Group status', 'État du groupe'),
+      tr('Origin', 'Origine'), 'Choix A', 'Choix Q', 'Choix R', 'Choix 5K',
+      tr('Choice by warehouse', 'Choix par emplacement'),
+      tr('ERPNext by warehouse', 'ERPNext par emplacement'), tr('Comment', 'Commentaire')];
+    const distributionText = (locations, values) => locations.map(w => {
+      const a = values[w];
+      return a ? w + ': ' + statuses.map((status, i) => status + '=' + a[i]).join(', ') : w + ': —';
+    }).join(' | ');
+    const rows = tabs[tab].filter(matches).flatMap(g => g.rows.filter(r => !r.off).map(r => {
+      const origin = r.source === null ? tr('Undecided', 'À déterminer') : r.source === -1 ? tr('Manual', 'Manuelle') : r.stock[r.source][0] + ' · ' + r.stock[r.source][1];
+      const phase = g.recount ? tr('Recount', 'À recompter') : g.done ? tr('Validated', 'Validé') : tr('Pending', 'En attente');
+      const choice = !r.off && r.source !== null;
+      return [campaign, names()[tab], g.item, g.name, g.wh, r.s, r.id, r.stamp, g.uom,
+        r.count, r.qty, phase,
+        origin, ...(choice ? r.q : [null, null, null, null]),
+        choice ? distributionText(g.writable, r.cells) : '', distributionText(g.locations, r.erp), r.comment];
+    }));
+    return [header, ...rows];
+  }
+
+  async function exportExcel() {
+    const data = exportRows();
+    const result = await rpc('export_review_excel', {rows: JSON.stringify(data)});
+    const bytes = Uint8Array.from(atob(result.xlsx), c => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = ('audit-' + campaign + '-' + (tab + 1)).replace(/[^a-zA-Z0-9._-]+/g, '-') + '.xlsx';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function listing() {
@@ -1008,7 +1049,7 @@ if('ResizeObserver' in window){
     }
     let map = new Map();
     for (const row of selected) {
-      let id = row.r.s;
+      let id = generationMode === 'tab' ? String(row.g.t) : row.r.s;
       if (!map.has(id)) map.set(id, []);
       map.get(id).push(row);
     }
@@ -1041,11 +1082,12 @@ if('ResizeObserver' in window){
     const heading = generated ? tr('Drafts created', 'Brouillons créés') : final ? tr('Confirm generation', 'Confirmer la génération') : tr('Count session preview', 'Aperçu des comptages');
     const msg = generated ? tr('No stock posted.', 'Aucun mouvement de stock créé.') : final ? tr('Drafts only. Detail lines and confirmed moves', 'Brouillons uniquement. Lignes de détail et déplacements confirmés') + ' · ' + proposal.details + ' / ' + proposal.moves + ' · ' + esc(proposal.target_date) + ' · ' + statuses.map(k => k + ' ' + num(proposal.by_status[k])).join(' / ') : tr('Provisional selection, before stock roll-forward.', 'Sélection provisoire avant actualisation du stock.');
     let note = waiting ? tr(' Unresolved groups left out of this preview · ', ' Groupes en attente hors aperçu · ') + num(waiting) : '';
-    let body = '<div class="muted">' + esc(campaign) + '</div>' + stats([[tr('Source sessions', 'Sessions sources'), sessions.length], [tr('Retained lines', 'Lignes retenues'), selected.length], [tr('Excluded lines', 'Lignes exclues'), skipped]]) + '<div class="info ' + (valid() ? 'green' : 'warn') + '">' + msg + note + '</div><div class="row apart"><h3>' + tr('Breakdown by session', 'Détail par session') + '</h3><span class="small muted">' + num(edits) + units(edits, tr(' modified line', ' ligne modifiée'), tr(' modified lines', ' lignes modifiées')) + '</span></div><input type="search" id="psearch" value="' + esc(previewQuery) + '" placeholder="' + tr('Find a session or item', 'Rechercher une session ou un article') + '"><div id="pgrid" class="note"></div>';
+    let body = '<div class="muted">' + esc(campaign) + '</div>' + stats([[generationMode === 'tab' ? tr('Audit tabs', 'Onglets d’audit') : tr('Source sessions', 'Sessions sources'), sessions.length], [tr('Retained lines', 'Lignes retenues'), selected.length], [tr('Excluded lines', 'Lignes exclues'), skipped]]) + '<div class="info ' + (valid() ? 'green' : 'warn') + '">' + msg + note + '</div><div class="row apart"><h3>' + (generationMode === 'tab' ? tr('Breakdown by audit tab', 'Détail par onglet d’audit') : tr('Breakdown by session', 'Détail par session')) + '</h3><span class="small muted">' + num(edits) + units(edits, tr(' modified line', ' ligne modifiée'), tr(' modified lines', ' lignes modifiées')) + '</span></div><input type="search" id="psearch" value="' + esc(previewQuery) + '" placeholder="' + tr('Find a group or item', 'Rechercher un groupe ou un article') + '"><div id="pgrid" class="note"></div>';
     let action = generated ? '' : final ? btn('confirm', tr('Create drafts', 'Créer les brouillons'), 'blue', 'send') : valid() && payload.can_generate && payload.can_edit !== false ? btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), 'blue', 'send') : '';
     modal(heading, body, btn('close', tr('Close', 'Fermer')) + action, true);
     drawPreview();
   }
+  const previewLabel = key => generationMode === 'tab' ? names()[Number(key)] : key;
   const draftId = i => documents.get(previewData.sessions[i][0]) || '';
 
   function drawPreview() {
@@ -1058,17 +1100,17 @@ if('ResizeObserver' in window){
       s,
       items,
       i
-    }) => s.toUpperCase().includes(q) || generated && draftId(i).includes(q) || items.some(({
+    }) => previewLabel(s).toUpperCase().includes(q) || generated && draftId(i).includes(q) || items.some(({
       g
     }) => g.item.toUpperCase().includes(q) || g.locations.some(w => w.toUpperCase().includes(q))));
     let max = Math.max(1, Math.ceil(group.length / 8));
     previewPage = Math.max(0, Math.min(previewPage, max - 1));
     let list = group.slice(previewPage * 8, previewPage * 8 + 8);
-    $('#pgrid').innerHTML = table([...(generated ? [tr('Draft ID', 'Brouillon')] : []), tr('Source session', 'Session source'), tr('Lines', 'Lignes'), tr('Modified', 'Modifiées'), tr('Locations', 'Emplacements'), ''], list.map(({
+    $('#pgrid').innerHTML = table([...(generated ? [tr('Draft ID', 'Brouillon')] : []), generationMode === 'tab' ? tr('Audit tab', 'Onglet d’audit') : tr('Source session', 'Session source'), tr('Lines', 'Lignes'), tr('Modified', 'Modifiées'), tr('Locations', 'Emplacements'), ''], list.map(({
       s,
       items,
       i
-    }) => '<tr>' + (generated ? '<td>' + esc(draftId(i)) + '</td>' : '') + '<td>' + btn('see:' + i, esc(s), 'cellink') + '</td><td>' + num(items.length) + '</td><td>' + items.filter(x => mod(x.r)).length + '</td><td>' + new Set(items.flatMap(({g,r}) => g.writable.filter(w => appliedStatuses(r,w).length))).size + '</td><td>' + btn('see:' + i, '', 'iconbare tiny', 'right', false, tr('Open session', 'Ouvrir la session') + ' ' + s) + '</td></tr>').join('')) + '<div class="row apart"><span class="muted small">' + num(group.length) + ' sessions</span><div class="pages">' + btn('pprev', '', 'icon', 'left', previewPage === 0, tr('Previous', 'Précédent')) + (previewPage + 1) + ' / ' + max + btn('pnext', '', 'icon', 'right', previewPage + 1 >= max, tr('Next', 'Suivant')) + '</div></div>';
+    }) => '<tr>' + (generated ? '<td>' + esc(draftId(i)) + '</td>' : '') + '<td>' + btn('see:' + i, esc(previewLabel(s)), 'cellink') + '</td><td>' + num(items.length) + '</td><td>' + items.filter(x => mod(x.r)).length + '</td><td>' + new Set(items.flatMap(({g,r}) => g.writable.filter(w => appliedStatuses(r,w).length))).size + '</td><td>' + btn('see:' + i, '', 'iconbare tiny', 'right', false, tr('Open details', 'Ouvrir le détail') + ' ' + previewLabel(s)) + '</td></tr>').join('')) + '<div class="row apart"><span class="muted small">' + num(group.length) + (generationMode === 'tab' ? tr(' tabs', ' onglets') : tr(' sessions', ' sessions')) + '</span><div class="pages">' + btn('pprev', '', 'icon', 'left', previewPage === 0, tr('Previous', 'Précédent')) + (previewPage + 1) + ' / ' + max + btn('pnext', '', 'icon', 'right', previewPage + 1 >= max, tr('Next', 'Suivant')) + '</div></div>';
   }
 
   function previewSession(i) {
@@ -1082,7 +1124,7 @@ if('ResizeObserver' in window){
         '<td><b>'+num(sum(r.cells[w]))+'</b></td><td>'+
         btn('previewDetail:'+i+':'+idx,tr('Details','Détail'),'mini','pane')+'</td></tr>';
     }).join('')).join('');
-    modal(esc((generated ? draftId(i)+' · ' : '')+s),
+    modal(esc((generated ? draftId(i)+' · ' : '')+previewLabel(s)),
       table([tr('Item','Article'),tr('Location','Emplacement'),...statuses,'Total',''],body),
       btn('back',tr('Back to preview','Retour à l’aperçu'),'','left'),true);
   }
@@ -1095,7 +1137,7 @@ if('ResizeObserver' in window){
       gs = tabs[tab],
       g = gs[i];
     if (op === 'exit') return leave();
-    if (payload.can_edit === false && ['save','generate','confirm','resetTab','unlock','reopen','approve','approveOne','resume','unexclude','recount','restoreQty','prepare'].includes(op)) return;
+    if (payload.can_edit === false && ['save','generate','mode','confirm','resetTab','unlock','reopen','approve','approveOne','resume','unexclude','recount','restoreQty','prepare'].includes(op)) return;
     if (pendingJob || busy) return;
     if (op === 'close') {
       dlg.close();
@@ -1121,6 +1163,7 @@ if('ResizeObserver' in window){
     }
     if (op === 'tab') return changeView(i);
     if (op === 'save') return task(persist);
+    if (op === 'exportExcel') return task(exportExcel);
     if (op === 'filters') {
       v.filters = !v.filters;
       panel();
@@ -1337,6 +1380,10 @@ if('ResizeObserver' in window){
   document.addEventListener('change', e => {
     const el = e.target,
       v = views[tab];
+    if (el.name === 'generation-mode' && (el.value === 'session' || el.value === 'tab') && el.checked) {
+      generationMode = el.value;
+      return;
+    }
     if (el.dataset.ex && payload.can_edit !== false) {
       const [i, j] = el.dataset.ex.split(':').map(Number);
       flip(tabs[tab][i], j);

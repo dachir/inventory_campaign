@@ -13,6 +13,7 @@
   "inventory_date",
   "difference_amount",
   "source_inventory_session",
+  "audit_review_tab",
   "section_break_rejw",
   "table_uawl",
   "section_break_uu8x",
@@ -80,6 +81,15 @@
    "label": "Source Inventory Session",
    "options": "Inventory Session",
    "read_only": 1
+  },
+  {
+   "fieldname": "audit_review_tab",
+   "fieldtype": "Select",
+   "label": "Audit Review Tab",
+   "options": "\nIdentical\nDifferent\nUnique",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Audit group from which this draft was generated."
   }
  ],
  "grid_page_length": 50,

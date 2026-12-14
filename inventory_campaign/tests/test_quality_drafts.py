@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from inventory_campaign.tests.test_count_review import confirmed, line, stock
+from inventory_campaign.tests.test_count_review import choice, confirmed, line, stock
 from inventory_campaign.tests.test_quality_review import cell_row
 from inventory_campaign.utils.count_review import Review, history
 
@@ -102,8 +102,8 @@ class TestDraftGeneration(unittest.TestCase):
                                       stock_uom="PC", ct_conversion_factor=2)
                                  for w, s, n in [("W", "A", 10), ("P", "5K", 20), ("P", "R", 30)])
 
-    def generate(self):
-        return self.worker.create_drafts(self.parent, self.review, TODAY, lambda *args, **kw: None)
+    def generate(self, mode="session"):
+        return self.worker.create_drafts(self.parent, self.review, TODAY, lambda *args, **kw: None, mode=mode)
 
     def test_partial_move_stock_roll_forward_and_evidence(self):
         self.assertEqual(self.api._summary(self.review)["by_status"], {"A": 1, "Q": 0, "R": 0, "5K": 1})
@@ -123,6 +123,35 @@ class TestDraftGeneration(unittest.TestCase):
         ids, keys = history(doc.table_uawl)
         self.assertEqual(ids, {"one"})
         self.assertEqual(keys, {("X", "W", "A"), ("X", "P", "5K")})
+
+    def test_three_tabs_group_multiple_sources_and_preserve_traceability(self):
+        raw = [line("a1", "S1", "A"), line("a2", "S2", "A"),
+               line("b1", "S1", "B"), line("b2", "S2", "B", quantities=(4, 0, 0, 0)),
+               line("c1", "S1", "C"), line("c2", "S2", "D")]
+        for row in raw:
+            row["uom"] = "PC"
+        self.review = Review("C", raw, set())
+        self.review.apply({
+            "a1": confirmed(choice("a1"), choice("a2", off=True)),
+            "b1": confirmed(choice("b1", off=True), choice("b2", n=4)),
+            "c1": confirmed(choice("c1")), "c2": confirmed(choice("c2")),
+        }, "Reviewer", TODAY)
+        self.frappe.stock = [dict(item_code=item, warehouse="W", quality_status="A", stock_balance=10,
+                                  stock_uom="PC", ct_conversion_factor=1) for item in "ABCD"]
+        self.assertEqual(self.api._summary(self.review, "tab")["sessions"], 3)
+        self.assertEqual(self.generate("tab"), {"0": "ICS-1", "1": "ICS-2", "2": "ICS-3"})
+        self.assertEqual([d.audit_review_tab for d in self.frappe.documents], ["Identical", "Different", "Unique"])
+        unique = self.frappe.documents[2]
+        self.assertIsNone(unique.source_inventory_session)
+        sources = {json.loads(row["source_inventory_json"])["sources"][0]["inventory_session"]
+                   for row in unique.table_uawl}
+        self.assertEqual(sources, {"S1", "S2"})
+        self.frappe.documents.clear()
+        self.assertEqual(self.api._summary(self.review, "session")["sessions"], 2)
+        self.assertEqual(self.generate("session"), {"S1": "ICS-1", "S2": "ICS-2"})
+        self.assertEqual([d.source_inventory_session for d in self.frappe.documents], ["S1", "S2"])
+        with self.assertRaisesRegex(ValueError, "Mode de génération"):
+            self.generate("invalid")
 
     def test_negative_roll_forward_requires_recount(self):
         self.frappe.stock[1]["stock_balance"] = 1

@@ -83,13 +83,15 @@ def create_inventory_count_session(inventory_session: str, mode: str = "variance
             "summary": plan["summary"], "lines": len(selected)}
 
 
-def _insert_count_draft(campaign, branch, target_date, source_session, selected, mode):
+def _insert_count_draft(campaign, branch, target_date, source_session, selected, mode, audit_review_tab=None):
     """Shared insert path for the historical actions and the campaign review."""
     count_session = frappe.new_doc("Inventory Count Session")
     count_session.inventory_campaign = campaign
     count_session.branch = branch
     count_session.inventory_date = target_date
     count_session.source_inventory_session = source_session
+    if audit_review_tab is not None:
+        count_session.audit_review_tab = audit_review_tab
     involved_warehouses = sorted({e["warehouse"] for e in selected})
     for warehouse in involved_warehouses:
         count_session.append("inventory_count_warehouses", {"warehouse": warehouse})

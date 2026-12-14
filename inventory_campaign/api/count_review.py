@@ -188,6 +188,25 @@ def load_review(campaign):
             "revision": review.revision(), "can_generate": bool(can_edit and frappe.has_permission(COUNT, ptype="create"))}
 
 
+@frappe.whitelist(methods=["POST"])
+@_validate_request
+def export_review_excel(campaign, rows):
+    """Export the caller's current view without saving its decisions."""
+    import base64
+    from frappe.utils.xlsxutils import make_xlsx
+
+    _load(campaign)
+    values = frappe.parse_json(rows) if isinstance(rows, str) else rows
+    check(isinstance(values, list) and 1 <= len(values) <= 50001,
+          "Nombre de lignes à exporter incorrect.")
+    check(all(isinstance(row, list) and len(row) == 20 and
+              all(value is None or type(value) in (str, int, float) for value in row) and
+              all(not isinstance(value, str) or len(value) <= 32000 for value in row)
+              for row in values), "Données d’export invalides.")
+    content = make_xlsx(values, "Audit").getvalue()
+    return {"xlsx": base64.b64encode(content).decode("ascii")}
+
+
 @frappe.whitelist()
 @_validate_request
 def duplicate_rows(campaign):
@@ -223,8 +242,9 @@ def save_review(campaign, revision, changes):
     return {"revision": review.revision(), "saved": len(records)}
 
 
-def _summary(review):
-    plan = review.plan()
+def _summary(review, mode="session"):
+    from inventory_campaign.api.review_drafts import generation_plan
+    plan = generation_plan(review, mode)
     rows = [row for parts in plan.values() for row in parts]
     return {"sessions": len(plan), "details": len(rows), "retained": len(review.groups),
             "excluded": len(review.raw) - len(review.groups),
@@ -236,10 +256,10 @@ def _summary(review):
 
 @frappe.whitelist(methods=["POST"])
 @_validate_request
-def preview_generation(campaign, revision):
+def preview_generation(campaign, revision, mode="session"):
     _, review = _load(campaign, generate=True)
     _assert_version(review, revision)
-    return _summary(review)
+    return _summary(review, mode)
 
 
 def _status_key(ticket):
@@ -248,14 +268,14 @@ def _status_key(ticket):
 
 @frappe.whitelist(methods=["POST"])
 @_validate_request
-def generate(campaign, revision, target_date):
+def generate(campaign, revision, target_date, mode="session"):
     _, review = _load(campaign, write=True, generate=True)
     _assert_version(review, revision)
-    check(target_date == _summary(review)["target_date"], "La date a changé. Relancez l’aperçu.")
+    check(target_date == _summary(review, mode)["target_date"], "La date a changé. Relancez l’aperçu.")
     ticket = uuid.uuid4().hex
     frappe.enqueue(PUBLIC + ".run_generation", queue="long", timeout=3600,
                    enqueue_after_commit=True, campaign=campaign, revision=revision,
-                   target_date=target_date, ticket=ticket, actor=frappe.session.user)
+                   target_date=target_date, ticket=ticket, actor=frappe.session.user, mode=mode)
     return {"ticket": ticket}
 
 
@@ -265,7 +285,7 @@ def generation_status(ticket, campaign=None):
     return frappe.cache().get_value(_status_key(ticket)) or {"state": "waiting"}
 
 
-def run_generation(campaign, revision, target_date, ticket, actor):
+def run_generation(campaign, revision, target_date, ticket, actor, mode="session"):
     """Worker only. The transaction covers all Draft inserts and the terminal decision markers."""
     check(actor == frappe.session.user, "Utilisateur de génération incorrect.")
     cache_key = _status_key(ticket)
@@ -279,14 +299,15 @@ def run_generation(campaign, revision, target_date, ticket, actor):
         _assert_version(review, revision)
         check(str(nowdate()) == target_date, "Date cible dépassée.")
         from inventory_campaign.api.review_drafts import create_drafts
-        documents = create_drafts(parent, review, target_date, report)
+        documents = create_drafts(parent, review, target_date, report, mode=mode)
         timestamp = now()
-        for key, (_, _, _, lines) in review.groups.items():
-            sid = next(line[1] for line in lines if review.records[line[0]]["decision"] == "Keep")
+        for key, (tab, _, _, lines) in review.groups.items():
+            kept = next(line for line in lines if review.records[line[0]]["decision"] == "Keep")
+            document_key = str(tab) if mode == "tab" else kept[1]
             for line in lines:
                 rec = review.records[line[0]]
                 rec.update(review_status="Generated" if rec["decision"] == "Keep" else "Excluded",
-                           inventory_count_session=documents[sid], generated_by=actor, generated_at=timestamp)
+                           inventory_count_session=documents[document_key], generated_by=actor, generated_at=timestamp)
         _persist(review, review.records)
         frappe.db.after_commit.add(lambda: report("done", documents=documents))
     except Exception:

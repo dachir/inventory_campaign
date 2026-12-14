@@ -32,7 +32,7 @@ class InventoryCountSession(Document):
         # may belong to only one active Count Session during that period.
         # Mobile-derived sessions use current stock and may share warehouse scope.
         # Preserve the original exclusive/date validations for manual sessions.
-        if not self.get("source_inventory_session"):
+        if not self.get("source_inventory_session") and self.get("audit_review_tab") not in ("Identical", "Different", "Unique"):
             self.validate_campaign_period()
             self.validate_warehouse_period_exclusivity()
         self.calculate_inventory_differences()

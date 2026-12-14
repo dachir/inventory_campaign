@@ -47,8 +47,23 @@ def _entry(line, current, cache, target_date):
     return {"warehouse": wh, "detail_values": detail}
 
 
-def create_drafts(parent, review, target_date, report):
-    plan = review.plan()
+def plan_by_tab(review):
+    """Group validated detail lines by their originating audit tab."""
+    result = {}
+    for lines in review.plan().values():
+        for line in lines:
+            tab = str(review.groups[line["group"]][0])
+            result.setdefault(tab, []).append(line)
+    return result
+
+
+def generation_plan(review, mode="session"):
+    check(mode in ("session", "tab"), "Mode de génération inconnu.")
+    return plan_by_tab(review) if mode == "tab" else review.plan()
+
+
+def create_drafts(parent, review, target_date, report, mode="session"):
+    plan = generation_plan(review, mode)
     required = {line["key"] for lines in plan.values() for line in lines}
     warehouses = sorted({key[1] for key in required})
     valid = set(frappe.get_list("Warehouse", filters={"name": ["in", warehouses], "is_group": 0,
@@ -68,11 +83,14 @@ def create_drafts(parent, review, target_date, report):
             check(key not in current, "Plusieurs soldes ERPNext pour la même clé de stock.")
             current[key] = row
     documents, cache = {}, {}
-    for index, (sid, lines) in enumerate(sorted(plan.items()), 1):
+    for index, (tab, lines) in enumerate(sorted(plan.items()), 1):
         entries = [_entry(line, current.get(line["key"]), cache, target_date) for line in lines]
-        doc = _insert_count_draft(parent.name, parent.branch, target_date, sid, entries, "campaign_review")
+        if mode == "tab":
+            doc = _insert_count_draft(parent.name, parent.branch, target_date, None, entries,
+                                      "campaign_review", audit_review_tab=("Identical", "Different", "Unique")[int(tab)])
+        else:
+            doc = _insert_count_draft(parent.name, parent.branch, target_date, tab, entries, "campaign_review")
         check(doc.docstatus == 0, "Le comptage généré doit rester en brouillon.")
-        documents[sid] = doc.name
-        if index % 10 == 0:
-            report("running", completed=index, total=len(plan))
+        documents[tab] = doc.name
+        report("running", completed=index, total=len(plan))
     return documents

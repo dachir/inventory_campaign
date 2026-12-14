@@ -4,3 +4,8 @@ Select an inventory campaign.,Sélectionnez une campagne d’inventaire.
 Open Inventory Count Auditing,Ouvrir l’audit des comptages d’inventaire
 Loading Inventory Count Auditing…,Chargement de l’audit des comptages d’inventaire…
 Unable to open the audit. Select the campaign to retry.,Impossible d’ouvrir l’audit. Sélectionnez une campagne pour réessayer.
+Audit Review Tab,Onglet d’audit
+Identical,Doublons identiques
+Different,Quantités ou statuts différents
+Unique,Lignes uniques
+Audit group from which this draft was generated.,Groupe d’audit à l’origine de ce brouillon.
