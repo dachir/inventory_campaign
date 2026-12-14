@@ -1,0 +1,321 @@
+--- before/inventory_campaign/__init__.py
++++ after/inventory_campaign/__init__.py
+@@ -1 +1 @@
+-__version__ = "0.0.1"
++__version__ = "0.1.0"
+--- before/inventory_campaign/inventory_campaign/doctype/inventory_campaign/inventory_campaign.js
++++ after/inventory_campaign/inventory_campaign/doctype/inventory_campaign/inventory_campaign.js
+@@ -1,8 +1,11 @@
+-// Copyright (c) 2026, Richard Amouzou and contributors
+-// For license information, please see license.txt
+-
+-// frappe.ui.form.on("Inventory Campaign", {
+-// 	refresh(frm) {
+-
+-// 	},
+-// });
++frappe.ui.form.on("Inventory Campaign", {
++    refresh(frm) {
++        if (frm.is_new() || frm.doc.docstatus === 2) return;
++        frm.add_custom_button(__("Revue des comptages"), () => {
++            if (frm.is_dirty()) return frappe.msgprint(__("Enregistrez la campagne avant la revue."));
++            frappe.require("/assets/inventory_campaign/js/count_review.js", () => {
++                inventory_campaign.open_review(frm.doc.name);
++            });
++        });
++    },
++});
+--- before/inventory_campaign/inventory_campaign/doctype/inventory_count_session/inventory_count_session.py
++++ after/inventory_campaign/inventory_campaign/doctype/inventory_count_session/inventory_count_session.py
+@@ -25,6 +25,9 @@
+     """
+ 
+     def validate(self):
++        if self.inventory_campaign:
++            from inventory_campaign.api.count_review import lock_campaign
++            lock_campaign(self.inventory_campaign)
+         # A Count Session must stay inside its campaign period, and a Warehouse
+         # may belong to only one active Count Session during that period.
+         # Mobile-derived sessions use current stock and may share warehouse scope.
+--- before/inventory_campaign/inventory_campaign/doctype/inventory_session/inventory_session.py
++++ after/inventory_campaign/inventory_campaign/doctype/inventory_session/inventory_session.py
+@@ -9,7 +9,16 @@
+ 
+ 
+ class InventorySession(Document):
+-    pass
++    def validate(self):
++        # No mobile form, import or REST payload may seed or overwrite a review.
++        old = self.get_doc_before_save()
++        existing = {r.name: r.get("custom_review_decision_json") for r in (old.get("items") or [])} if old else {}
++        for row in self.get("items") or []:
++            if (row.get("custom_review_decision_json") or None) != (existing.get(row.name) or None):
++                frappe.throw("Utilisez la revue de campagne pour modifier une décision.")
++
++    def before_update_after_submit(self):
++        self.validate()
+ 
+ 
+ @frappe.whitelist()
+@@ -65,11 +74,22 @@
+                             else "No non-zero inventory differences require treatment."),
+                 "summary": plan["summary"]}
+ 
++    from inventory_campaign.api.count_review import guard_legacy_generation
++    guard_legacy_generation(source, selected)
++    count_session = _insert_count_draft(
++        source.campaign, plan["campaign"].branch, plan["target_date"], source.name, selected, mode
++    )
++    return {"created": True, "name": count_session.name, "mode": mode,
++            "summary": plan["summary"], "lines": len(selected)}
++
++
++def _insert_count_draft(campaign, branch, target_date, source_session, selected, mode):
++    """Shared insert path for the historical actions and the campaign review."""
+     count_session = frappe.new_doc("Inventory Count Session")
+-    count_session.inventory_campaign = source.campaign
+-    count_session.branch = plan["campaign"].branch
+-    count_session.inventory_date = plan["target_date"]
+-    count_session.source_inventory_session = source.name
++    count_session.inventory_campaign = campaign
++    count_session.branch = branch
++    count_session.inventory_date = target_date
++    count_session.source_inventory_session = source_session
+     involved_warehouses = sorted({e["warehouse"] for e in selected})
+     for warehouse in involved_warehouses:
+         count_session.append("inventory_count_warehouses", {"warehouse": warehouse})
+@@ -80,8 +100,7 @@
+         values["source_inventory_json"] = frappe.as_json(evidence)
+         count_session.append("table_uawl", values)
+     count_session.insert()
+-    return {"created": True, "name": count_session.name, "mode": mode,
+-            "summary": plan["summary"], "lines": len(selected)}
++    return count_session
+ 
+ 
+ def _build_inventory_audit_plan(inventory_session: str) -> dict:
+@@ -201,88 +220,11 @@
+             historical_physical_qty - historical_system_qty
+         )
+ 
+-        current_system_qty = flt(current.get("stock_balance")) if current else 0.0
+-        adjusted_physical_qty = flt(
+-            current_system_qty + historical_difference_qty
+-        )
+-
+-        # Avoid tiny negative values caused only by floating-point arithmetic.
+-        if abs(adjusted_physical_qty) <= 0.000001:
+-            adjusted_physical_qty = 0.0
+-
+-        negative_stock = 1 if adjusted_physical_qty < 0 else 0
+-        if negative_stock:
+-            negative_rows += 1
+-
+-        if current:
+-            factor = flt(current.get("ct_conversion_factor")) or 1.0
+-            detail_values = {
+-                "item_group": current.get("item_group"),
+-                "item_code": current.get("item_code"),
+-                "item_name": current.get("item_name"),
+-                "stock_uom": current.get("stock_uom"),
+-                "warehouse": current.get("warehouse"),
+-                "quality_status": current.get("quality_status") or "A",
+-                "stock_account": current.get("stock_account"),
+-                "stock_balance": flt(current.get("stock_balance")),
+-                "ct_conversion_factor": factor,
+-                "qty_in_ct": flt(current.get("qty_in_ct")),
+-                "valuation_rate": flt(current.get("valuation_rate")),
+-                "stock_valuation": flt(current.get("stock_valuation")),
+-                "manual_valuation_required": int(
+-                    current.get("manual_valuation_required") or 0
+-                ),
+-            }
+-        else:
+-            defaults_key = (item_code, warehouse)
+-            if defaults_key not in defaults_cache:
+-                defaults_cache[defaults_key] = _get_mobile_detail_defaults(
+-                    item_code=item_code, warehouse=warehouse,
+-                    quality_status=quality_status,
+-                )
+-
+-            defaults = defaults_cache[defaults_key]
+-            factor = flt(defaults.get("ct_conversion_factor")) or 1.0
+-            detail_values = {
+-                "item_group": defaults.get("item_group"),
+-                "item_code": defaults.get("item_code"),
+-                "item_name": defaults.get("item_name"),
+-                "stock_uom": defaults.get("stock_uom"),
+-                "warehouse": defaults.get("warehouse"),
+-                "quality_status": quality_status or "A",
+-                "stock_account": defaults.get("stock_account"),
+-                "stock_balance": 0,
+-                "ct_conversion_factor": factor,
+-                "qty_in_ct": 0,
+-                "valuation_rate": 0,
+-                "stock_valuation": 0,
+-                "manual_valuation_required": 0,
+-            }
+-
+-        adjusted_physical_count_ct = flt(adjusted_physical_qty / factor)
+-
+-        source_json = _build_roll_forward_source_json(
+-            source_inventory_session=source.name,
+-            historical_inventory_date=historical_inventory_date,
+-            target_inventory_date=target_inventory_date,
+-            historical_physical=historical_physical_entry,
+-            historical_system=historical_system_entry,
+-            current_system_qty=current_system_qty,
+-            adjusted_physical_qty=adjusted_physical_qty,
+-            negative_stock=bool(negative_stock),
+-        )
+-
+-        detail_values.update(
+-            {
+-                "physical_count": adjusted_physical_count_ct,
+-                "quantity_difference": 0,
+-                "physical_stock_value": flt(detail_values.get("stock_valuation")),
+-                "difference_amount": 0,
+-                "manual_entry": 0,
+-                "negative_stock": negative_stock,
+-                "source_inventory_json": frappe.as_json(source_json),
+-            }
+-        )
++        detail_values, current_system_qty, adjusted_physical_qty = _roll_forward_detail(
++            key, historical_physical_entry, historical_system_entry, current, defaults_cache,
++            source.name, historical_inventory_date, target_inventory_date,
++        )
++        negative_rows += detail_values["negative_stock"]
+ 
+         detail_records.append({
+             "item_code": item_code,
+@@ -364,6 +306,96 @@
+     }
+ 
+ 
++def _roll_forward_detail(key, historical_physical_entry, historical_system_entry, current,
++                         defaults_cache, source_session, historical_inventory_date,
++                         target_inventory_date, tolerance=0.000001):
++    """Identical stock, CT conversion, valuation defaults and evidence for both paths."""
++    item_code, warehouse, quality_status = key
++    historical_difference_qty = flt(historical_physical_entry.get("qty")) - flt(historical_system_entry.get("qty"))
++    current_system_qty = flt(current.get("stock_balance")) if current else 0.0
++    adjusted_physical_qty = flt(
++        current_system_qty + historical_difference_qty
++    )
++
++    # Avoid tiny negative values caused only by floating-point arithmetic.
++    if abs(adjusted_physical_qty) <= tolerance:
++        adjusted_physical_qty = 0.0
++
++    negative_stock = 1 if adjusted_physical_qty < 0 else 0
++
++    if current:
++        factor = flt(current.get("ct_conversion_factor")) or 1.0
++        detail_values = {
++            "item_group": current.get("item_group"),
++            "item_code": current.get("item_code"),
++            "item_name": current.get("item_name"),
++            "stock_uom": current.get("stock_uom"),
++            "warehouse": current.get("warehouse"),
++            "quality_status": current.get("quality_status") or "A",
++            "stock_account": current.get("stock_account"),
++            "stock_balance": flt(current.get("stock_balance")),
++            "ct_conversion_factor": factor,
++            "qty_in_ct": flt(current.get("qty_in_ct")),
++            "valuation_rate": flt(current.get("valuation_rate")),
++            "stock_valuation": flt(current.get("stock_valuation")),
++            "manual_valuation_required": int(
++                current.get("manual_valuation_required") or 0
++            ),
++        }
++    else:
++        defaults_key = (item_code, warehouse)
++        if defaults_key not in defaults_cache:
++            defaults_cache[defaults_key] = _get_mobile_detail_defaults(
++                item_code=item_code, warehouse=warehouse,
++                quality_status=quality_status,
++            )
++
++        defaults = defaults_cache[defaults_key]
++        factor = flt(defaults.get("ct_conversion_factor")) or 1.0
++        detail_values = {
++            "item_group": defaults.get("item_group"),
++            "item_code": defaults.get("item_code"),
++            "item_name": defaults.get("item_name"),
++            "stock_uom": defaults.get("stock_uom"),
++            "warehouse": defaults.get("warehouse"),
++            "quality_status": quality_status or "A",
++            "stock_account": defaults.get("stock_account"),
++            "stock_balance": 0,
++            "ct_conversion_factor": factor,
++            "qty_in_ct": 0,
++            "valuation_rate": 0,
++            "stock_valuation": 0,
++            "manual_valuation_required": 0,
++        }
++
++    adjusted_physical_count_ct = flt(adjusted_physical_qty / factor)
++
++    source_json = _build_roll_forward_source_json(
++        source_inventory_session=source_session,
++        historical_inventory_date=historical_inventory_date,
++        target_inventory_date=target_inventory_date,
++        historical_physical=historical_physical_entry,
++        historical_system=historical_system_entry,
++        current_system_qty=current_system_qty,
++        adjusted_physical_qty=adjusted_physical_qty,
++        negative_stock=bool(negative_stock),
++    )
++
++    detail_values.update(
++        {
++            "physical_count": adjusted_physical_count_ct,
++            "quantity_difference": 0,
++            "physical_stock_value": flt(detail_values.get("stock_valuation")),
++            "difference_amount": 0,
++            "manual_entry": 0,
++            "negative_stock": negative_stock,
++            "source_inventory_json": frappe.as_json(source_json),
++        }
++    )
++
++    return detail_values, current_system_qty, adjusted_physical_qty
++
++
+ def _prepare_inventory_session_rows(source):
+     """Return deduplicated physical rows and a unique system occurrence pool."""
+ 
+--- before/inventory_campaign/inventory_campaign/doctype/inventory_session_item/inventory_session_item.json
++++ after/inventory_campaign/inventory_campaign/doctype/inventory_session_item/inventory_session_item.json
+@@ -27,6 +27,7 @@
+   "system_qty",
+   "difference_qty",
+   "system_stock_json",
++  "custom_review_decision_json",
+   "recoding_section",
+   "recoding_required",
+   "recoding_status",
+@@ -262,13 +263,22 @@
+    "fieldname": "qty_obsolete",
+    "fieldtype": "Data",
+    "label": "Quantit\u00e9 Obsol\u00e8te"
++  },
++  {
++   "fieldname": "custom_review_decision_json",
++   "fieldtype": "JSON",
++   "label": "Review Decision",
++   "read_only": 1,
++   "hidden": 1,
++   "no_copy": 1,
++   "print_hide": 1
+   }
+  ],
+  "grid_page_length": 50,
+  "index_web_pages_for_search": 1,
+  "istable": 1,
+  "links": [],
+- "modified": "2026-07-01 09:11:39.807640",
++ "modified": "2026-12-14 14:00:00.000000",
+  "modified_by": "Administrator",
+  "module": "Inventory Campaign",
+  "name": "Inventory Session Item",

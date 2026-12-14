@@ -25,6 +25,9 @@ class InventoryCountSession(Document):
     """
 
     def validate(self):
+        if self.inventory_campaign:
+            from inventory_campaign.api.count_review import lock_campaign
+            lock_campaign(self.inventory_campaign)
         # A Count Session must stay inside its campaign period, and a Warehouse
         # may belong to only one active Count Session during that period.
         # Mobile-derived sessions use current stock and may share warehouse scope.

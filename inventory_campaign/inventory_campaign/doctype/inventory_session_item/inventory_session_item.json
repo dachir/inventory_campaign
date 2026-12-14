@@ -27,6 +27,7 @@
   "system_qty",
   "difference_qty",
   "system_stock_json",
+  "custom_review_decision_json",
   "recoding_section",
   "recoding_required",
   "recoding_status",
@@ -262,13 +263,22 @@
    "fieldname": "qty_obsolete",
    "fieldtype": "Data",
    "label": "Quantit\u00e9 Obsol\u00e8te"
+  },
+  {
+   "fieldname": "custom_review_decision_json",
+   "fieldtype": "JSON",
+   "label": "Review Decision",
+   "read_only": 1,
+   "hidden": 1,
+   "no_copy": 1,
+   "print_hide": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-07-01 09:11:39.807640",
+ "modified": "2026-12-14 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Inventory Campaign",
  "name": "Inventory Session Item",
