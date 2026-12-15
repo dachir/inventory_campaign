@@ -16,6 +16,12 @@
   },
   {
    "role": "Stock Manager"
+  },
+  {
+   "role": "Inventory Campaign Manager"
+  },
+  {
+   "role": "Stock User"
   }
  ],
  "script": null,

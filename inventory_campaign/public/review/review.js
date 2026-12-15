@@ -474,10 +474,7 @@ window.mountReview = function (payload, rpc, closeReview) {
       const locked = payload.can_edit === false || g.done || g.recount,
         editable = tab !== 0 && !r.off && !locked,
         ref = g.i + ':' + j;
-      let status = '<span id="state' + r.dom + '">' + stateBadge(r) + '</span>';
-      if (payload.can_edit !== false && !r.off && tab === 1 && !generated && !g.recount) {
-        if (g.done) status = btn('reopen:' + ref, tr('Reopen', 'Rouvrir'), 'mini goodbtn', 'reset');else if (keep(g).length === 1 && settled(r)) status = btn('approveOne:' + ref, tr('Validate', 'Valider'), 'mini blue', 'check');
-      }
+      const status = '<span id="state' + r.dom + '">' + stateBadge(r) + '</span>';
       return `<tr id="r${r.dom}" class="${dup ? g.i % 2 ? 'pairB' : 'pairA' : ''} ${r.off ? 'strike' : ''} ${r === active ? 'selected' : ''}">
  ${dup ? '<td class="center exth"><input type="checkbox" data-ex="' + ref + '" aria-label="' + tr('Exclude', 'Exclure') + ' ' + esc(g.item) + ' · ' + esc(r.s) + '" class="exclude" ' + (r.off ? 'checked ' : '') + (locked ? 'disabled' : '') + '></td>' : ''}
  <td class="cut start itemInfo" title="${esc(g.name)}"><button type="button" class="cellink" data-act="detail:${ref}">${esc(g.item)}</button><span>${esc(g.name)}</span></td>
@@ -579,7 +576,7 @@ window.mountReview = function (payload, rpc, closeReview) {
     const pages = gs.length ? `<div class="pages">${btn('prev', '', 'icon', 'left', v.page === 0, tr('Previous', 'Précédent'))}<span>${range}</span>${btn('next', '', 'icon', 'right', v.page + 1 >= np, tr('Next', 'Suivant'))}<span class="split"></span><select aria-label="${tr('Page size', 'Taille de page')}" data-key="size">${options(sizes.map(n => [n, n + ' / page']), size)}</select>${np > 6 ? `<input aria-label="Page" title="Page" class="jumper" type="number" min="1" max="${np}" value="${v.page + 1}" id="jump">` : ''}</div>` : '<div></div>';
     let right = '';
     if (!generated && tabs[tab].length) {
-      if (full(tab)) right = btn('unlock', tr('Reopen tab', 'Rouvrir cet onglet'), '', 'reset');else if (tab === 0) right = btn('resetTab', tr('Reset selection', 'Réinitialiser'), 'textbtn') + btn('approve', tr('Validate all groups', 'Valider tous les groupes'), 'blue', 'check');else if (tab === 2) right = btn('resetTab', tr('Reset changes', 'Annuler les modifications'), 'textbtn') + btn('approve', tr('Validate unique items', 'Valider les lignes uniques'), 'blue', 'check');else if (!full(1)) right = btn('approve', tr('Validate ready groups', 'Valider les groupes prêts'), 'blue', 'check') + btn('nextopen', tr('Next pending group', 'Groupe à traiter suivant'), 'textbtn', 'right');
+      if (full(tab)) right = btn('approve', tr('Tab validated', 'Onglet validé'), '', 'lock', true);else if (tab === 0) right = btn('resetTab', tr('Reset selection', 'Réinitialiser'), 'textbtn') + btn('approve', tr('Validate all groups', 'Valider tous les groupes'), 'blue', 'check');else if (tab === 2) right = btn('resetTab', tr('Reset changes', 'Annuler les modifications'), 'textbtn') + btn('approve', tr('Validate unique items', 'Valider les lignes uniques'), 'blue', 'check');else if (!full(1)) right = btn('approve', tr('Validate tab', 'Valider l’onglet'), 'blue', 'check') + btn('nextopen', tr('Next pending group', 'Groupe à traiter suivant'), 'textbtn', 'right');
     }
     if (payload.can_edit === false) right = '';
     return content + '<div class="actions">' + pages + '<div class="row buttons">' + right + '</div></div>';
@@ -587,7 +584,7 @@ window.mountReview = function (payload, rpc, closeReview) {
 
   function panel() {
     const open = full(tab);
-    $('#main').innerHTML = toolbar() + (open ? '<div class="summarybar row slim">' + icon('ok') + tr('All lines in this tab have been validated.', 'Toutes les lignes de cet onglet sont validées.') + '</div>' : '') + '<div id="listing">' + listing() + '</div>';
+    $('#main').innerHTML = toolbar() + (open ? '<div class="summarybar row slim">' + icon('ok') + tr('This tab is validated and locked. Excluded lines remain excluded.', 'Cet onglet est validé et verrouillé. Les lignes exclues restent exclues.') + '</div>' : '') + '<div id="listing">' + listing() + '</div>';
     renderSide();
   }
 
@@ -988,14 +985,6 @@ if('ResizeObserver' in window){
     place(keep(g)[0]);
   }
 
-  function approveGroup(g) {
-    if (!ready(g)) return;
-    g.done = true;
-    g.when = now();
-    chosen = g.i;
-    commit();
-  }
-
   function moveWarning(groups) {
     const moving = groups.map(g => keep(g)[0]).filter(r => matchType(r) === 'MOVED');
     if (!moving.length) return '';
@@ -1009,27 +998,31 @@ if('ResizeObserver' in window){
 
   function approveTab() {
     const gs = tabs[tab].filter(g => !g.done),
-      possible = gs.filter(g => ready(g)),
-      left = gs.length - possible.length;
-    if (!possible.length) {
-      const group = gs[0];
-      if (group) place(keep(group)[0]);
+      unresolved = gs.filter(g => !ready(g));
+    if (!gs.length) return;
+    if (unresolved.length) {
+      const first = unresolved[0];
+      place(keep(first)[0]);
+      toast(tr('Resolve every group in this tab before validation.', 'Résolvez tous les groupes de cet onglet avant validation.') + ' · ' + num(unresolved.length));
       return;
     }
-    const msg = tr('All ready groups across all pages will be validated. Unresolved cases will stay open.', 'Tous les choix prêts, sur toutes les pages, seront validés. Les cas à résoudre resteront ouverts.');
-    ask(names()[tab], msg + moveWarning(possible) + stats([[tr('Rows', 'Lignes'), gs.reduce((n, g) => n + g.rows.length, 0)], [tr('Retained', 'Retenues'), possible.length], [tr('Unresolved groups', 'À résoudre'), left]]), possible.some(g => matchType(keep(g)[0]) === 'MOVED') ? tr('Confirm including moves', 'Valider avec les déplacements') : tr('Validate', 'Valider'), () => {
+    const msg = tr('All groups in this tab, across all pages, will be validated and locked. Excluded rows will remain excluded. This cannot be reopened.', 'Tous les groupes de cet onglet, sur toutes les pages, seront validés et verrouillés. Les lignes exclues resteront exclues. Cette validation ne pourra pas être rouverte.');
+    ask(names()[tab], msg + moveWarning(gs) + stats([[tr('Rows', 'Lignes'), gs.reduce((n, g) => n + g.rows.length, 0)], [tr('Retained', 'Retenues'), gs.length], [tr('Excluded', 'Exclues'), gs.reduce((n, g) => n + g.rows.length - 1, 0)]]), gs.some(g => matchType(keep(g)[0]) === 'MOVED') ? tr('Confirm including moves', 'Valider avec les déplacements') : tr('Validate and lock', 'Valider et verrouiller'), () => {
+      if (gs.some(g => !ready(g))) return;
       const time = now();
-      possible.forEach(g => {
-        if (ready(g)) {
-          g.done = true;
-          g.when = time;
+      const previous = gs.map(g => [g, g.done, g.when]);
+      for (const g of gs) { g.done = true; g.when = time; }
+      active = null;
+      mark();
+      redraw();
+      return task(async () => {
+        try {
+          await persist();
+        } catch (error) {
+          for (const [g, done, when] of previous) { g.done = done; g.when = when; }
+          throw error;
         }
       });
-      if (left > 0) {
-        views[tab] = defaults(tab);
-        views[tab].only = 'block';
-      }
-      commit();
     });
   }
 
@@ -1239,31 +1232,13 @@ if('ResizeObserver' in window){
     if (op === 'see') return previewSession(i);
     if (generated) return;
     if (op === 'confirm' && valid()) return startGeneration();
-    if (op === 'resetTab' && !full(tab)) return ask(tr('Reset tab?', 'Réinitialiser cet onglet ?'), tr('Remove all decisions in this tab, including validations.', 'Les choix et validations de toutes les pages de cet onglet seront effacés.'), tr('Reset', 'Réinitialiser'), () => {
-      gs.forEach(resetGroup);
+    if (op === 'resetTab' && !full(tab)) return ask(tr('Reset tab?', 'Réinitialiser cet onglet ?'), tr('Remove unvalidated decisions in this tab, across all pages.', 'Les choix non validés de toutes les pages de cet onglet seront effacés.'), tr('Reset', 'Réinitialiser'), () => {
+      gs.filter(group => !group.done).forEach(resetGroup);
       views[tab] = defaults(tab);
       commit();
     }, true);
-    if (op === 'unlock') {
-      gs.forEach(a => a.done = false);
-      commit();
-      return;
-    }
-    if (op === 'reopen') {
-      g.done = false;
-      active = g.rows[j];
-      active.expanded.clear();
-      $('#drawer').scrollTop = 0;
-      commit(false);
-      return;
-    }
     if (op === 'nextopen') return nextPending();
     if (op === 'approve') return approveTab();
-    if (op === 'approveOne') {
-      const row = g.rows[j];
-      if (matchType(row) === 'MOVED') return ask(tr('Confirm relocation', 'Confirmer le déplacement'), moveWarning([g]), tr('Validate', 'Valider'), () => approveGroup(g));
-      return approveGroup(g);
-    }
     if (!active) return;
     const r = active,
       h = r.g;

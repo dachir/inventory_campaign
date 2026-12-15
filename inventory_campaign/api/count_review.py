@@ -235,6 +235,23 @@ def save_review(campaign, revision, changes, generation_mode=None):
         isinstance(state, list) and len(state) == 2 and isinstance(state[1], list)
         and all(isinstance(row, list) and len(row) == 9 for row in state[1])
         for state in values.values()), "Rechargez la revue pour utiliser la répartition par emplacement.")
+    check(not set(values).difference(review.groups), "Actualisez les groupes de la campagne.")
+    # A previously validated group is immutable, including its excluded rows.
+    for key, state in values.items():
+        prior = review.states.get(key)
+        if prior and prior[0] == "Validated":
+            check(state == prior, "Cet onglet contient une décision validée et verrouillée.")
+    values = {key: state for key, state in values.items()
+              if review.states.get(key, [None])[0] != "Validated"}
+    # Validation is atomic for all groups in each affected tab, even when the
+    # client displays only one page or applies a filter.
+    tabs_to_validate = {review.groups[key][0] for key, state in values.items()
+                        if state[0] == "Validated" and
+                        review.states.get(key, [None])[0] != "Validated"}
+    for tab in tabs_to_validate:
+        check(all(values.get(key, review.states.get(key, [None]))[0] == "Validated"
+                  for key, group in review.groups.items() if group[0] == tab),
+              "Tous les groupes de l’onglet doivent être prêts avant validation.")
     for phase, rows in values.values():
         if phase == "Validated":
             for row in rows:

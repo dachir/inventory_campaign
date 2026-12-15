@@ -280,7 +280,48 @@ class TestDraftGeneration(unittest.TestCase):
         self.api.save_review("C", self.review.revision(), {}, generation_mode="session")
         self.assertEqual(self.api.load_review("C")["generation_mode"], "session")
 
+    def test_validating_tab_is_atomic_and_cannot_be_reopened(self):
+        from copy import deepcopy
+
+        raw = [line("one", item="A"), line("two", "S2", item="B")]
+        self.review = Review("C", raw, set())
+        self.api._load = lambda *args, **kwargs: (self.parent, self.review)
+        self.api._persist = lambda *args: None
+        a = confirmed(cell_row("one", {"W": [5, 0, 0, 0]}))
+        b = confirmed(cell_row("two", {"W": [5, 0, 0, 0]}))
+        with self.assertRaisesRegex(ValueError, "Tous les groupes"):
+            self.api.save_review("C", self.review.revision(), {"one": a})
+        self.assertEqual(self.review.states, {})
+        self.api.save_review("C", self.review.revision(), {"one": a, "two": b})
+        self.assertEqual(self.review.states["one"][0], "Validated")
+        altered = deepcopy(a)
+        altered[0] = "Pending"
+        with self.assertRaisesRegex(ValueError, "verrouillée"):
+            self.api.save_review("C", self.review.revision(), {"one": altered})
+        altered = deepcopy(a)
+        altered[1][0][7] = "modification"
+        with self.assertRaisesRegex(ValueError, "verrouillée"):
+            self.api.save_review("C", self.review.revision(), {"one": altered})
+        self.assertEqual(self.review.states["one"], a)
+
+    def test_excluded_rows_remain_locked_after_validation(self):
+        from copy import deepcopy
+
+        raw = [line("one"), line("two", "S2")]
+        self.review = Review("C", raw, set())
+        self.api._load = lambda *args, **kwargs: (self.parent, self.review)
+        self.api._persist = lambda *args: None
+        state = confirmed(cell_row("one", {"W": [5, 0, 0, 0]}),
+                          cell_row("two", {"W": [5, 0, 0, 0]}, off=True))
+        self.api.save_review("C", self.review.revision(), {"one": state})
+        changed = deepcopy(state)
+        changed[1][0][1] = True
+        changed[1][1][1] = False
+        with self.assertRaisesRegex(ValueError, "verrouillée"):
+            self.api.save_review("C", self.review.revision(), {"one": changed})
+
     def test_direct_bulk_approval_cannot_skip_multi_warehouse_confirmation(self):
+        self.review = Review("C", list(self.review.raw.values()), set())
         self.api._load = lambda *args, **kwargs: (self.parent, self.review)
         unprepared = cell_row("one", {"W": [5, 0, 0, 0], "P": [0, 0, 0, 3]}, 0)
         with self.assertRaisesRegex(ValueError, "Préparez la répartition"):
