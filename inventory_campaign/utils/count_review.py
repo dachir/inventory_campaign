@@ -166,7 +166,9 @@ def _warehouse_record(places, cells, record, resolved):
         if erp:
             system = [round(n + m, 6) for n, m in zip(system, old, strict=True)]
         proposed = cells.get(wh)
-        visible = record["corrected_qty"] is not None and record["session_distribution"] is not None
+        visible = record["corrected_qty"] is not None and (
+            record["session_distribution"] is not None or record["final_distribution"] is not None
+        )
         choice = proposed if visible else None
         # A suggested 0 outside the physical count is NOT an order to clear stock.
         # Only a confirmed MOVED origin authorises an outgoing remote leg.
@@ -266,12 +268,13 @@ class Review:
     def apply(self, changes, user, timestamp, final=False):
         check(isinstance(changes, dict), "Format des corrections incorrect.")
         check(not set(changes).difference(self.groups), "Actualisez les groupes de la campagne.")
-        self.states.update(changes)
+        # Failed validation must not leave even a partial tab in the working review.
+        states = {**self.states, **changes}
         if final:
-            check(self.groups and len(self.states) == len(self.groups), "La revue est incomplète.")
+            check(self.groups and len(states) == len(self.groups), "La revue est incomplète.")
         used, targets = set(), set()
         updates, winners = {}, []
-        for key, state in self.states.items():
+        for key, state in states.items():
             tab, item, wh, lines = self.groups[key]
             phase, inputs = state
             check(phase in ("Pending", "Recount", "Validated"), "Phase inconnue.")
@@ -308,8 +311,15 @@ class Review:
                 keep += int(not off)
                 resolved = not off and (validated or prepared)
                 if resolved:
-                    check(not edited and origin is not None and round(sum(alloc), 6) == amount,
-                          "Origine ou répartition à confirmer. Le total doit égaler la quantité retenue.")
+                    detail_total = round(sum(alloc), 6)
+                    check(detail_total == amount,
+                          f"{item} / {wh} : retenue {amount:.6f}, total du détail Choix {detail_total:.6f}.")
+                    # Version 2 locks the actual choice, not the preparation flags.
+                    # An ambiguous match never authorises an outgoing stock leg.
+                    if version == 1 or not validated:
+                        check(not edited and origin is not None, "Origine ou répartition à confirmer.")
+                    if final:
+                        check(origin is not None, f"Origine à préciser avant génération pour {item} / {wh}.")
                     if match:
                         ref = (item, match[0], match[1])
                         check(ref not in used, "Origine ERPNext déjà utilisée dans un autre groupe.")
@@ -335,6 +345,8 @@ class Review:
                 }
                 if version == 2:
                     record["input"].append([[w, a] for w, a in cells.items()])
+                    # Reserve the explicit targets even if the origin is still blank.
+                    # Only a MOVED match can add an outgoing remote zero.
                     _warehouse_record(self.positions[rid], cells, record, resolved)
                 if resolved:
                     for place, status, *_ in components(record):
@@ -342,7 +354,13 @@ class Review:
                         check(target not in targets and target not in self.consumed,
                               f"Stock déjà attribué ou traité pour {item} / {place} / {status}.")
                         targets.add(target)
-                if key in changes:
+                prior = self.records.get(rid)
+                # Do not re-stamp the excluded siblings or the original quantity approval.
+                unchanged = prior and prior["phase"] == "Validated" and prior["input"] == values
+                if key in changes and not unchanged:
+                    if prior and prior["phase"] == "Validated" and prior["match_type"] == "AMBIGUOUS":
+                        record.update(reviewed_at=prior["reviewed_at"], reviewed_by=prior["reviewed_by"],
+                                      origin_confirmed_at=timestamp, origin_confirmed_by=user)
                     updates[rid] = record
                 else:
                     prior = self.records[rid]
@@ -352,6 +370,7 @@ class Review:
                 if validated and not off:
                     winners.append((key, record))
             check(keep == 1 if validated or tab != 1 else keep >= 1, "Conservez une ligne par groupe.")
+        self.states.update(changes)
         self.records.update(updates)
         return updates, winners
 

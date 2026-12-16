@@ -224,6 +224,21 @@ def duplicate_rows(campaign):
             for rid, _, q, *_ in lines for row in [review.raw[rid]]]
 
 
+def _complete_origin(prior, current):
+    """The only permitted change after validation is filling one missing origin."""
+    if current[0] != "Validated" or len(current[1]) != len(prior[1]):
+        return False
+    changed = 0
+    for old, new in zip(prior[1], current[1], strict=True):
+        if old == new:
+            continue
+        if (len(old) != 9 or old[1] or old[4] is not None or type(new[4]) is not int
+                or old[:4] != new[:4] or old[5:] != new[5:]):
+            return False
+        changed += 1
+    return changed == 1
+
+
 @frappe.whitelist(methods=["POST"])
 @_validate_request
 def save_review(campaign, revision, changes, generation_mode=None):
@@ -236,13 +251,15 @@ def save_review(campaign, revision, changes, generation_mode=None):
         and all(isinstance(row, list) and len(row) == 9 for row in state[1])
         for state in values.values()), "Rechargez la revue pour utiliser la répartition par emplacement.")
     check(not set(values).difference(review.groups), "Actualisez les groupes de la campagne.")
-    # A previously validated group is immutable, including its excluded rows.
+    # Quantities, allocations and exclusions stay locked, even during origin completion.
+    completed = set()
     for key, state in values.items():
         prior = review.states.get(key)
-        if prior and prior[0] == "Validated":
-            check(state == prior, "Cet onglet contient une décision validée et verrouillée.")
+        if prior and prior[0] == "Validated" and state != prior:
+            check(_complete_origin(prior, state), "Cet onglet contient une décision validée et verrouillée.")
+            completed.add(key)
     values = {key: state for key, state in values.items()
-              if review.states.get(key, [None])[0] != "Validated"}
+              if key in completed or review.states.get(key, [None])[0] != "Validated"}
     # Validation is atomic for all groups in each affected tab, even when the
     # client displays only one page or applies a filter.
     tabs_to_validate = {review.groups[key][0] for key, state in values.items()
@@ -252,11 +269,8 @@ def save_review(campaign, revision, changes, generation_mode=None):
         check(all(values.get(key, review.states.get(key, [None]))[0] == "Validated"
                   for key, group in review.groups.items() if group[0] == tab),
               "Tous les groupes de l’onglet doivent être prêts avant validation.")
-    for phase, rows in values.values():
-        if phase == "Validated":
-            for row in rows:
-                if not row[1] and isinstance(row[8], list) and len(row[8]) > 1:
-                    check(row[5] is True, "Préparez la répartition entre emplacements avant de valider.")
+    # Review.apply recomputes the four totals from the warehouse cells. No
+    # separate manual preparation is required by the tab validation action.
     records, _ = review.apply(values, frappe.session.user, now())
     _persist(review, records)
     if generation_mode is not None and generation_mode != (getattr(parent, "audit_generation_mode", None) or "session"):

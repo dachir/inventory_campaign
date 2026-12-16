@@ -81,13 +81,18 @@ window.mountReview = function (payload, rpc, closeReview) {
     return r.g.writable.some(w => !equal(r.cells[w], initial[w]));
   }
 
-  function incomplete(r) {
-    return r.off || r.prepared || r.g.done ? [] : r.g.writable.filter(w => w !== r.g.wh);
+  // The retained amount is independent of the editable distribution.
+  // Locations assigned to another physical count are read-only references.
+  function detailTotal(r) {
+    const parts = r.g.writable.map(w => r.cells[w]);
+    if (!parts.length || parts.some(a => !Array.isArray(a) || a.length !== 4 ||
+        a.some(v => !Number.isFinite(v) || v < 0))) return NaN;
+    return sum(totals(parts));
   }
 
   const known = a => a && a.every(Number.isFinite);
-  const canEdit = r => payload.can_edit !== false && !!r && !r.off && !r.g.done && !r.g.recount && r.source !== null && !generated;
-  const hasChoice = r => !r.off && r.source !== null;
+  const canEdit = r => payload.can_edit !== false && !!r && !r.off && !r.g.done && !r.g.recount && !generated;
+  const hasChoice = r => !r.off;
   function difference(r, w) {
     if (!hasChoice(r) || !r.sys || !r.g.writable.includes(w)) return null;
     return r.cells[w].map((n, i) => round(n - (r.erp[w]?.[i] || 0)));
@@ -213,11 +218,13 @@ window.mountReview = function (payload, rpc, closeReview) {
   }
   rows.forEach(resetRow);
   const mod = r => r.qty !== r.count || r.source !== r.initialSource || changedAllocation(r) || !!r.comment;
-  const fullDist = r => r.q.length === 4 && r.q.every(v => Number.isFinite(v) && v >= 0) && sum(r.q) === r.qty;
+  const fullDist = r => Number.isFinite(r.qty) && r.qty >= 0 && detailTotal(r) === r.qty;
   const refTaken = (r, k) => k !== null && k >= 0 && uses.has(r.code(k)) && [...uses.get(r.code(k))].some(g => g !== r.g && g.rows.some(x => !x.off && (x.prepared || g.done) && x.source !== null && x.source >= 0 && x.code(x.source) === r.code(k)));
-  const settled = r => !incomplete(r).length && r.source !== null && fullDist(r) && !r.edited && !refTaken(r, r.source);
-  const ready = (g, onlyDone = false) => !g.recount && (!onlyDone || g.done) && keep(g).length === 1 && settled(keep(g)[0]);
-  const blocked = g => !ready(g);
+  const originPending = r => !r.off && (r.source === null || refTaken(r, r.source));
+  const selectionPending = g => g.recount || keep(g).length !== 1;
+  const blocked = g => g.rows.some(r => !r.off && !fullDist(r));
+  const ready = g => !selectionPending(g) && !blocked(g);
+  const unresolvedOrigins = () => rows.filter(r => r.g.done && originPending(r));
   const defaults = t => ({
     search: '',
     page: 0,
@@ -338,6 +345,7 @@ window.mountReview = function (payload, rpc, closeReview) {
     dirty = false;
     saveMsg = "saved";
     head();
+    if (active?.g.done) renderSide();
   }
 
   function commit(close = true) {
@@ -349,6 +357,13 @@ window.mountReview = function (payload, rpc, closeReview) {
 
   function prepareFinal() {
     if (!valid() || !flat.length || pendingJob) return;
+    const missing = unresolvedOrigins();
+    if (missing.length) {
+      if (dlg.open) dlg.close();
+      place(missing[0]);
+      toast(tr('Stock origins required before generation', 'Origines à préciser avant génération') + ' · ' + num(missing.length));
+      return;
+    }
     return task(async () => {
       await persist();
       proposal = await rpc("preview_generation", {
@@ -392,7 +407,7 @@ window.mountReview = function (payload, rpc, closeReview) {
   }
 
   function startGeneration() {
-    if (pendingJob || generated || !valid() || dirty || !proposal) return;
+    if (pendingJob || generated || !valid() || unresolvedOrigins().length || dirty || !proposal) return;
     return task(async () => {
       const result = await rpc("generate", {
         revision,
@@ -435,7 +450,7 @@ window.mountReview = function (payload, rpc, closeReview) {
   function head() {
     document.documentElement.lang = fr ? 'fr' : 'en';
     const n = filled(),
-      status = !flat.length ? tag(tr('Nothing pending', 'Aucune ligne à traiter'), 'good') : generated ? tag(tr('Generated', 'Généré'), 'good', 'ok') : n === 3 ? tag(tr('Ready', 'Prêt'), 'good') : tag(tr('In review', 'En révision'));
+      status = !flat.length ? tag(tr('Nothing pending', 'Aucune ligne à traiter'), 'good') : generated ? tag(tr('Generated', 'Généré'), 'good', 'ok') : n === 3 && unresolvedOrigins().length ? tag(tr('Origins pending', 'Origines à préciser'), 'warn') : n === 3 ? tag(tr('Ready', 'Prêt'), 'good') : tag(tr('In review', 'En révision'));
     $('#head').innerHTML = `<nav><div class="frame navwrap"><div class="row"><div class="row crumbs">${tr('Inventory Campaign', 'Campagne d’inventaire')} <span>/</span> <b>${esc(campaign)}</b></div></div></div></nav>
  <div class="frame"><div class="titlebar"><div><div class="row"><h1>${tr('Inventory Count Auditing', 'Audit des comptages d’inventaire')}</h1>${status}</div><div class="row subtitle">${esc(campaign)} <span>·</span> ${esc(payload.branch || '')}</div></div>
  <div class="row head-actions"><span class="savedlabel" id="saveLabel">${dirty ? tr('Unsaved changes', 'Non enregistré') : saveMsg === 'saved' ? tr('Saved in ERPNext', 'Enregistré dans ERPNext') : ''}</span>${generated || payload.can_edit === false ? '' : `<fieldset class="generation-mode"><legend>${tr('Generation', 'Génération')}</legend><label><input type="radio" name="generation-mode" value="session" ${generationMode === 'session' ? 'checked' : ''} ${!payload.can_generate ? 'disabled' : ''}> ${tr('By session', 'Par session')}</label><label><input type="radio" name="generation-mode" value="tab" ${generationMode === 'tab' ? 'checked' : ''} ${!payload.can_generate ? 'disabled' : ''}> ${tr('By tab', 'Par onglet')}</label></fieldset>` + btn('save', tr('Save', 'Enregistrer'), 'blue', 'save')}</div></div>
@@ -445,26 +460,27 @@ window.mountReview = function (payload, rpc, closeReview) {
   function foot() {
     const pending = flat.reduce((n, g) => n + (g.done ? 0 : g.rows.length), 0),
       n = filled(),
-      ready = valid();
-    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + units(pending, tr(' line to review', ' ligne à vérifier'), tr(' lines to review', ' lignes à vérifier')) : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? '' : btn('generate', tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate || payload.can_edit === false, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
+      ready = valid(),
+      left = ready ? unresolvedOrigins().length : 0;
+    $('#foot').innerHTML = `<div class="frame footin"><div class="row">${icon(generated ? 'ok' : 'stack')}<div><strong>${generated ? tr('Drafts created', 'Brouillons créés') : pending ? num(pending) + units(pending, tr(' line to review', ' ligne à vérifier'), tr(' lines to review', ' lignes à vérifier')) : tr('Review complete', 'Revue terminée')}</strong><div class="small muted">${tr('Drafts only', 'Génération en brouillon uniquement')}</div></div></div><div class="footprogress"><div class="small muted">${n} / 3 ${tr('tabs validated', 'onglets validés')}</div><div class="track"><i style="width:${100 * n / 3}%"></i></div></div><div class="row toolsright">${btn('preview', tr('Preview', 'Aperçu'), '', 'eye')}${generated ? '' : btn('generate', left ? tr('Check origins', 'Préciser les origines') + ' · ' + num(left) : tr('Generate Count Sessions', 'Générer les comptages'), ready ? 'blue' : '', ready ? 'send' : 'lock', !ready || !payload.can_generate || payload.can_edit === false, ready ? '' : tr('Validate all three tabs first', 'Validez d’abord les trois onglets'))}</div></div>`;
   }
 
   function matches(g) {
     const v = views[tab],
       q = v.search.trim().toUpperCase();
-    return (!v.wh || g.locations.includes(v.wh)) && (!v.only || v.only === 'done' && g.done || v.only === 'pending' && !g.done || v.only === 'block' && blocked(g) || v.only === 'recount' && g.recount || v.only === 'move' && keep(g).some(r => matchType(r) === 'MOVED') || v.only === 'ready' && ready(g) && !g.done) && (!v.session || g.rows.some(r => r.s === v.session)) && (!v.modified || g.rows.some(mod)) && (!q || [g.item, g.name, ...g.locations, ...g.rows.flatMap(r => [r.s, r.id])].some(s => s.toUpperCase().includes(q)));
+    return (!v.wh || g.locations.includes(v.wh)) && (!v.only || v.only === 'done' && g.done || v.only === 'pending' && !g.done || v.only === 'block' && blocked(g) || v.only === 'origin' && g.rows.some(originPending) || v.only === 'select' && selectionPending(g) || v.only === 'recount' && g.recount || v.only === 'move' && keep(g).some(r => matchType(r) === 'MOVED') || v.only === 'ready' && ready(g) && !g.done) && (!v.session || g.rows.some(r => r.s === v.session)) && (!v.modified || g.rows.some(mod)) && (!q || [g.item, g.name, ...g.locations, ...g.rows.flatMap(r => [r.s, r.id])].some(s => s.toUpperCase().includes(q)));
   }
   const stateBadge = r => {
     if (r.off) return tag(tr('Excluded', 'Exclue'), 'bad');
     if (r.g.recount) return tag(tr('Recount', 'À recompter'), 'warn');
+    if (!fullDist(r)) return tag(tr('Total mismatch', 'À répartir'), 'warn');
+    if (originPending(r)) return tag(tr('Origin ?', 'Origine ?'), 'warn');
     if (r.g.done) return tag(generated ? tr('Generated', 'Générée') : tr('Validated', 'Validée'), 'good', 'check');
-    if (r.source === null || refTaken(r, r.source)) return tag(tr('Match', 'Origine ?'), 'warn');
-    if (!r.edited && incomplete(r).length) return tag(tr('Review', 'À confirmer'), 'warn');
-    if (!fullDist(r)) return tag(tr('Allocate', 'À répartir'), 'warn');
-    if (r.edited) return tag(tr('Draft', 'Brouillon'), 'warn');
+    if (keep(r.g).length !== 1) return tag(tr('Select one', 'À décider'), 'neutral');
     if (matchType(r) === 'MOVED') return tag(tr('Move', 'Déplacement'), 'warn');
     if (r.prepared) return tag(tr('Prepared', 'Préparée'), 'good');
-    return keep(r.g).length === 1 ? tag(tr('Keep', 'Garder'), 'good') : tag(tr('Open', 'À décider'), 'neutral');
+    if (r.edited) return tag(tr('Ready', 'Prête'), 'good');
+    return tag(tr('Keep', 'Garder'), 'good');
   };
 
   function listTable(shown) {
@@ -501,6 +517,17 @@ window.mountReview = function (payload, rpc, closeReview) {
   const options = (values, cur) => values.map(([val, text]) => '<option value="' + esc(val) + '" ' + (String(val) === String(cur) ? 'selected' : '') + '>' + esc(text) + '</option>').join('');
   const selectList = (key, title, values, cur) => `<label>${title}<select data-key="${key}">${options([['', tr('All', 'Tous')], ...values], cur)}</select></label>`;
 
+  function mismatchButton(count, view) {
+    return count || view.only === 'block' ? btn('blocked', view.only === 'block' ?
+      tr('Show all', 'Tout afficher') : num(count) + tr(' to resolve', ' à résoudre'), 'alertBtn', 'info') : '';
+  }
+
+  function updateMismatchCounter() {
+    // Keep focus and text selection in the cell being edited.
+    const target = $('#mismatchCount');
+    if (target) target.innerHTML = mismatchButton(tabs[tab].filter(blocked).length, views[tab]);
+  }
+
   function toolbar() {
     const v = views[tab],
       groups = tabs[tab],
@@ -512,8 +539,8 @@ window.mountReview = function (payload, rpc, closeReview) {
     const toggle = `<label class="check"><input type="checkbox" class="switch" data-key="modified" ${v.modified ? 'checked' : ''}>${tr('Modified only', 'Modifications seules')}</label>`;
     const uniqueList = a => [...new Set(a)].sort().map(t => [t, t]),
       filtered = v.wh || v.session || v.only || v.modified;
-    const review = selectList('only', tr('Review', 'Validation'), [['pending', tr('Pending', 'En attente')], ['ready', tr('Ready', 'Prêt à valider')], ['done', tr('Validated', 'Validé')], ['block', tr('Review needed', 'À résoudre')], ['move', tr('Moves', 'Déplacements')], ['recount', tr('Recount', 'À recompter')]], v.only);
-    return `<div class="tools"><div class="row hintwrap"><h2>${label}</h2>${done ? tag(num(done) + tr(' validated', (tab === 2 ? ' validée' : ' validé') + (done > 1 ? 's' : '')), 'good', 'check') : ''}${b || v.only === 'block' ? btn('blocked', v.only === 'block' ? tr('Show all', 'Tout afficher') : num(b) + tr(' to resolve', ' à résoudre'), 'alertBtn', 'info') : ''}</div>
+    const review = selectList('only', tr('Review', 'Validation'), [['pending', tr('Pending', 'En attente')], ['ready', tr('Ready', 'Prêt à valider')], ['done', tr('Validated', 'Validé')], ['block', tr('Total mismatch', 'À résoudre')], ['select', tr('Selection or recount', 'Sélection ou recomptage')], ['origin', tr('Origins pending', 'Origines à préciser')], ['move', tr('Moves', 'Déplacements')], ['recount', tr('Recount', 'À recompter')]], v.only);
+    return `<div class="tools"><div class="row hintwrap"><h2>${label}</h2>${done ? tag(num(done) + tr(' validated', (tab === 2 ? ' validée' : ' validé') + (done > 1 ? 's' : '')), 'good', 'check') : ''}<span id="mismatchCount">${mismatchButton(b, v)}</span></div>
  <div class="row side"><label class="search">${icon('search')}<input id="find" type="search" autocomplete="off" placeholder="${tr('Item, location, session', 'Article, lieu, session')}" value="${esc(v.search)}"></label>${btn('filters', tr('Filters', 'Filtres') + (filtered ? ' •' : ''), v.filters || filtered ? 'hasfilter' : '', 'filter')}${btn('exportExcel', tr('Export Excel', 'Exporter Excel'), '', 'download')}</div></div>
  ${v.filters ? '<div class="filters">' + selectList('wh', tr('Location', 'Emplacement'), uniqueList(groups.flatMap(g => g.locations)), v.wh) + selectList('session', 'Session', uniqueList(groups.flatMap(g => g.rows.map(r => r.s))), v.session) + review + toggle + btn('clear', tr('Clear filters', 'Effacer les filtres'), 'textbtn', 'reset') + '</div>' : ''}`;
   }
@@ -534,7 +561,7 @@ window.mountReview = function (payload, rpc, closeReview) {
     const rows = tabs[tab].filter(matches).flatMap(g => g.rows.filter(r => !r.off).map(r => {
       const origin = r.source === null ? tr('Undecided', 'À déterminer') : r.source === -1 ? tr('Manual', 'Manuelle') : r.stock[r.source][0] + ' · ' + r.stock[r.source][1];
       const phase = g.recount ? tr('Recount', 'À recompter') : g.done ? tr('Validated', 'Validé') : tr('Pending', 'En attente');
-      const choice = !r.off && r.source !== null;
+      const choice = hasChoice(r);
       return [campaign, names()[tab], g.item, g.name, g.wh, r.s, r.id, r.stamp, g.uom,
         r.count, r.qty, phase,
         origin, ...(choice ? r.q : [null, null, null, null]),
@@ -631,7 +658,7 @@ window.mountReview = function (payload, rpc, closeReview) {
       legacy = originalDecision(g),
       system = legacy ? originalBalance(r) : r.sys,
       kept = !r.off,
-      ok = settled(r) && kept && !g.recount && (g.done || r.prepared);
+      ok = fullDist(r) && kept && !g.recount && (g.done || r.prepared);
     const status = g.done ? generated ? r.off ? 'Excluded' : 'Generated' : 'Validated' : g.recount ? 'Recount' : 'Pending';
     return {
       review_status: status,
@@ -714,6 +741,14 @@ if('ResizeObserver' in window){
     }
   }
 
+  // A validated quantity cannot be changed. Only an origin left blank at
+  // validation may still be supplied, until that selection is saved.
+  function canCompleteOrigin(r) {
+    if (payload.can_edit === false || generated || r.off || !r.g.done) return false;
+    const prior = JSON.parse(before.get(groupID(r.g)));
+    return prior[0] === 'Validated' && prior[1][r.j][4] === null;
+  }
+
   function renderSide() {
     const dr = $('#drawer'),
       r = active;
@@ -723,8 +758,8 @@ if('ResizeObserver' in window){
     if (!active) return;
     const g = r.g,
       locked = payload.can_edit === false || g.done || g.recount || r.off,
-      edit = !locked && r.source !== null;
-    const choices = r.needsOrigin || r.canMove ? '<label class="pickSource">' + tr('Stock origin', 'Origine du stock') + '<select id="origin" ' + (locked ? 'disabled' : '') + '><option value="">' + tr('Select an origin', 'Sélectionner une origine') + '</option>' + r.candidates.map(k => '<option value="' + k + '" ' + (k === r.source ? 'selected ' : '') + (refTaken(r, k) ? 'disabled' : '') + '>' + esc(r.stock[k][0]) + ' · ' + num(r.stock[k][2]) + ' ' + r.stock[k][1] + (refTaken(r, k) ? tr(' · in use', ' · déjà utilisée') : '') + '</option>').join('') + '<option value="-1" ' + (r.source === -1 ? 'selected' : '') + '>' + tr('No match · manual decision', 'Sans correspondance · décision manuelle') + '</option></select></label>' : '';
+      originLocked = locked && !canCompleteOrigin(r);
+    const choices = r.needsOrigin || r.canMove || r.source === null ? '<label class="pickSource">' + tr('Stock origin', 'Origine du stock') + '<select id="origin" ' + (originLocked ? 'disabled' : '') + '><option value="">' + tr('Select an origin', 'Sélectionner une origine') + '</option>' + r.candidates.map(k => '<option value="' + k + '" ' + (k === r.source ? 'selected ' : '') + (refTaken(r, k) ? 'disabled' : '') + '>' + esc(r.stock[k][0]) + ' · ' + num(r.stock[k][2]) + ' ' + r.stock[k][1] + (refTaken(r, k) ? tr(' · in use', ' · déjà utilisée') : '') + '</option>').join('') + '<option value="-1" ' + (r.source === -1 ? 'selected' : '') + '>' + tr('No match · manual decision', 'Sans correspondance · décision manuelle') + '</option></select></label>' : '';
     const command = payload.can_edit === false || g.done ? '' : g.recount ? btn('resume', tr('Resume review', 'Reprendre la revue'), '', 'reset') : r.off ? btn('unexclude', tr('Restore row', 'Rétablir la ligne'), '', 'reset') : btn('prepare', tr('Prepare decision', 'Préparer la décision'), 'blue', 'check');
     const bar = document.createElement('div');
     bar.id = 'pickBar';
@@ -807,7 +842,7 @@ if('ResizeObserver' in window){
           } else {
             values=statuses.map((status,i)=>{
               const x=r.cells[w][i];
-              return '<td>'+(editable?'<input class="entry" type="text" inputmode="decimal" autocomplete="off" maxlength="15" data-loc="'+idx+'" data-quality="'+i+'" aria-label="'+esc(w)+' · '+status+'" placeholder="0" value="'+field(x)+'">':cellText(locked||r.off||r.source===null?null:x,false))+'</td>'
+              return '<td>'+(editable?'<input class="entry" type="text" inputmode="decimal" autocomplete="off" maxlength="15" data-loc="'+idx+'" data-quality="'+i+'" aria-label="'+esc(w)+' · '+status+'" placeholder="0" value="'+field(x)+'">':cellText(locked||r.off?null:x,false))+'</td>'
             }).join('')+'<td id="choice-total-'+idx+'"></td>';
           }
           return '<tr class="'+(locked?'referenceOnly':'')+'" data-warehouse="'+esc(w)+'">'+label+values+'</tr>';
@@ -825,8 +860,8 @@ if('ResizeObserver' in window){
   function refreshSide() {
     const r=active;
     if(!r||!$('#agg-choice-0'))return;
-    const editable=canEdit(r), open=r.expanded.has('choice'), missed=incomplete(r);
-    const available=!r.off&&r.source!==null;
+    const editable=canEdit(r);
+    const available=hasChoice(r);
     const invalid=!!$('#layout .entry.wrong');
     const defaults=initialCells(r), mobile=sessionMap(r);
     const aggregates={
@@ -846,7 +881,6 @@ if('ResizeObserver' in window){
         a.forEach((n,i)=>{
           const input=$('[data-loc="'+j+'"][data-quality="'+i+'"]');
           if(input){
-            input.classList.toggle('blankCell',n===0&&missed.includes(w));
             input.classList.toggle('edited',n!==null&&n!==defaults[w][i]);
           }
         });
@@ -861,28 +895,28 @@ if('ResizeObserver' in window){
 
       });
     });
-    const note=$('#leftNote'), delta=round(r.qty-sum(r.q));
+    const note=$('#leftNote'), delta=round(r.qty-detailTotal(r));
     const flags=[];
     if(r.off)flags.push(tr('Excluded','Exclue'));
+    else if(r.g.done&&originPending(r))flags.push(tr('Set origin before generation','Origine requise avant génération'));
     else if(r.g.done)flags.push(tr('Validated','Validée')+(originalDecision(r.g)?' · v1':''));
     else if(r.g.recount)flags.push(tr('Recount','À recompter'));
-    else if(r.source===null||refTaken(r,r.source))flags.push(tr('Select an origin','Origine à confirmer'));
     else if(invalid)flags.push(tr('Invalid quantity','Quantité invalide'));
     else{
       if (r.g.t===0 && delta) flags.push(tr('Fixed total','Total fixe'));
       if(delta)flags.push(num(Math.abs(delta))+(delta>0?tr(' to allocate',' à répartir'):tr(' too many',' en trop')));
-      if(missed.length&&!r.edited)flags.push(open?num(missed.length)+(missed.length===1?tr(' location pending',' emplacement à confirmer'):tr(' locations pending',' emplacements à confirmer')):tr('Expand Choice to review','Dépliez Choix pour vérifier'));
+      if(originPending(r))flags.push(tr('Set origin before generation','Origine requise avant génération'));
       if(!flags.length)flags.push(num(r.qty)+' '+r.g.uom);
     }
     note.textContent=flags.join(' · ');
-    note.classList.toggle('warning',!r.off&&!r.g.done&&(!fullDist(r)||invalid||r.source===null||refTaken(r,r.source)));
+    note.classList.toggle('warning',!r.off&&(!fullDist(r)||invalid||originPending(r)));
     $('#agg-choice-4').classList.toggle('over',available&&delta!==0);
     const prepareButton=$('[data-act="prepare"]');
-    if(prepareButton)prepareButton.disabled=!editable||invalid||!fullDist(r)||refTaken(r,r.source);
+    if(prepareButton)prepareButton.disabled=!editable||invalid||!fullDist(r)||originPending(r);
   }
 
   function help() {
-    const hints = fr ? ['Cochez les lignes à exclure. Elles restent visibles, barrées en rouge. Pour les doublons identiques, vous pouvez changer la ligne proposée.', 'Corrigez Retenue dans le tableau. Détail ouvre ou replie la répartition, y compris sur les lignes barrées.', 'Session affecte les utilisables au statut proposé, les quantités à vérifier à Q et les pièces endommagées ou obsolètes à R. Sans correspondance, les utilisables vont en A.', 'Dépliez Session, ERPNext, Choix ou Écart pour consulter les emplacements. Le relevé sélectionné est prioritaire. Chaque solde apparaît une fois. Un tiret indique une donnée absente ou un emplacement géré par une autre ligne physique.', 'Dépliez Choix pour saisir A, Q, R et 5K. Les totaux sont automatiques. Le total des doublons identiques reste fixe. Préparez les répartitions sur plusieurs emplacements.', 'Écart compare le choix au stock historique des emplacements modifiables. Un écart souligné sur un statut distant à 0 est indicatif. Seule une origine de déplacement confirmée autorise sa mise à zéro.', 'Un déplacement confirmé applique la différence du statut à son origine. Sans certitude, choisissez la ventilation manuelle ou demandez un recomptage dans le menu (…).', 'La somme A, Q, R et 5K doit égaler la quantité retenue. Préparer la décision conserve cette ligne et écarte les autres.', 'Enregistrer conserve le travail en cours dans ERPNext. Valider enregistre les décisions prêtes. Générer crée uniquement des brouillons après confirmation.'] : ['Check extra lines to exclude them. One line must remain per group.', 'Edit the retained amount in the grid. Details opens the quality table for any line.', 'Usable units take the suggested status or A. Verify goes to Q, damaged and obsolete to R.', 'Expand Choice to allocate A, Q, R, 5K. The total for identical duplicates is fixed. Prepare multi-location allocations. A location counted on another line is read-only. Variance compares editable locations. An underlined remote variance is informational only. Remote zeroes are applied only for a confirmed move.', 'A confirmed move applies the difference at the original location. Select manual allocation or request a recount when uncertain.', 'Allocate the retained quantity across A, Q, R and 5K. Prepare keeps the selected row.', 'Save stores work in ERPNext. Validate saves ready groups. Generation creates drafts only.'];
+    const hints = fr ? ['Cochez les lignes à exclure. Elles restent visibles, barrées en rouge. Pour les doublons identiques, vous pouvez changer la ligne proposée.', 'Corrigez Retenue dans le tableau. Détail ouvre ou replie la répartition, y compris sur les lignes barrées.', 'Session affecte les utilisables au statut proposé, les quantités à vérifier à Q et les pièces endommagées ou obsolètes à R. Sans correspondance, les utilisables vont en A.', 'Dépliez Session, ERPNext, Choix ou Écart pour consulter les emplacements. Le relevé sélectionné est prioritaire. Chaque solde apparaît une fois. Un tiret indique une donnée absente ou un emplacement géré par une autre ligne physique.', 'Dépliez Choix pour saisir A, Q, R et 5K. Les totaux sont automatiques. Le total des doublons identiques reste fixe. La préparation est facultative. Le total Choix doit égaler Retenue. Précisez les origines avant la génération.', 'Écart compare le choix au stock historique des emplacements modifiables. Un écart souligné sur un statut distant à 0 est indicatif. Seule une origine de déplacement confirmée autorise sa mise à zéro.', 'Un déplacement confirmé applique la différence du statut à son origine. Sans certitude, choisissez la ventilation manuelle ou demandez un recomptage dans le menu (…).', 'La somme A, Q, R et 5K doit égaler la quantité retenue. Préparer la décision conserve cette ligne et écarte les autres.', 'Enregistrer conserve le travail en cours dans ERPNext. Valider enregistre les décisions prêtes. Générer crée uniquement des brouillons après confirmation.'] : ['Check extra lines to exclude them. One line must remain per group.', 'Edit the retained amount in the grid. Details opens the quality table for any line.', 'Usable units take the suggested status or A. Verify goes to Q, damaged and obsolete to R.', 'Expand Choice to allocate A, Q, R, 5K. The total for identical duplicates is fixed. Preparation is optional. Choice must equal Retained. Resolve origins before generation. A location counted on another line is read-only. Variance compares editable locations. An underlined remote variance is informational only. Remote zeroes are applied only for a confirmed move.', 'A confirmed move applies the difference at the original location. Select manual allocation or request a recount when uncertain.', 'Allocate the retained quantity across A, Q, R and 5K. Prepare keeps the selected row.', 'Save stores work in ERPNext. Validate saves ready groups. Generation creates drafts only.'];
     modal(tr('Review guide', 'Guide de la revue'), '<ol class="helpList">' + hints.map(a => '<li>' + a + '</li>').join('') + '</ol>');
   }
 
@@ -998,16 +1032,31 @@ if('ResizeObserver' in window){
 
   function approveTab() {
     const gs = tabs[tab].filter(g => !g.done),
-      unresolved = gs.filter(g => !ready(g));
+      unresolved = gs.filter(blocked);
     if (!gs.length) return;
     if (unresolved.length) {
-      const first = unresolved[0];
-      place(keep(first)[0]);
-      toast(tr('Resolve every group in this tab before validation.', 'Résolvez tous les groupes de cet onglet avant validation.') + ' · ' + num(unresolved.length));
+      const first = keep(unresolved[0]).find(r => !fullDist(r));
+      place(first);
+      first.expanded.add('choice');
+      paintTable(first);
+      toast(tr('Retained and Choice totals differ', 'Totaux Retenue et Choix différents') +
+        ' · ' + num(unresolved.length) + ' · ' + first.g.item + ' (' + num(first.qty) + ' / ' + num(detailTotal(first)) + ')');
       return;
     }
+    // Selection is a separate user decision. Never pick a winner for unequal counts.
+    const undecided = gs.filter(selectionPending);
+    if (undecided.length) {
+      const first = undecided[0];
+      place(keep(first)[0] || first.rows[0]);
+      toast((first.recount ? tr('Resume the recount first.', 'Reprenez le recomptage en attente.') :
+        tr('Keep one row per group.', 'Conservez une seule ligne par groupe.')) + ' · ' + first.item);
+      return;
+    }
+    const pending = gs.filter(g => originPending(keep(g)[0])).length;
+    const originNote = pending ? '<p>' + tr('Origins to set before generation', 'Origines à préciser avant génération') +
+      ' · ' + num(pending) + '</p>' : '';
     const msg = tr('All groups in this tab, across all pages, will be validated and locked. Excluded rows will remain excluded. This cannot be reopened.', 'Tous les groupes de cet onglet, sur toutes les pages, seront validés et verrouillés. Les lignes exclues resteront exclues. Cette validation ne pourra pas être rouverte.');
-    ask(names()[tab], msg + moveWarning(gs) + stats([[tr('Rows', 'Lignes'), gs.reduce((n, g) => n + g.rows.length, 0)], [tr('Retained', 'Retenues'), gs.length], [tr('Excluded', 'Exclues'), gs.reduce((n, g) => n + g.rows.length - 1, 0)]]), gs.some(g => matchType(keep(g)[0]) === 'MOVED') ? tr('Confirm including moves', 'Valider avec les déplacements') : tr('Validate and lock', 'Valider et verrouiller'), () => {
+    ask(names()[tab], msg + originNote + moveWarning(gs) + stats([[tr('Rows', 'Lignes'), gs.reduce((n, g) => n + g.rows.length, 0)], [tr('Retained', 'Retenues'), gs.length], [tr('Excluded', 'Exclues'), gs.reduce((n, g) => n + g.rows.length - 1, 0)]]), gs.some(g => matchType(keep(g)[0]) === 'MOVED') ? tr('Confirm including moves', 'Valider avec les déplacements') : tr('Validate and lock', 'Valider et verrouiller'), () => {
       if (gs.some(g => !ready(g))) return;
       const time = now();
       const previous = gs.map(g => [g, g.done, g.when]);
@@ -1032,7 +1081,7 @@ if('ResizeObserver' in window){
       skipped = 0;
     for (let g of flat) {
       const kept = keep(g);
-      if (!ready(g, false)) {
+      if (!ready(g)) {
         waiting++;
         continue;
       }
@@ -1277,6 +1326,7 @@ if('ResizeObserver' in window){
     r.edited = true;
     r.prepared = false;
     mark();
+    updateMismatchCounter();
     const s = $('#decision' + r.dom);
     if (s) s.innerHTML = stateBadge(r);
     if (r === active) refreshSide();
@@ -1304,12 +1354,6 @@ if('ResizeObserver' in window){
       if(r.cells[w][+quality]!==n){
         r.cells[w][+quality]=n;
         r.q=totals(Object.values(r.cells));
-        if(r.g.t!==0)r.qty=sum(r.q);
-        const retained=$('#r'+r.dom+' .end.num'),input=retained?.querySelector('[data-total]');
-        if(input){
-          input.value=field(r.qty);
-          input.classList.toggle('edited',r.qty!==r.count);
-        }else if(retained)retained.textContent=num(r.qty);
         updated(r);
       }
     }else{
@@ -1371,6 +1415,15 @@ if('ResizeObserver' in window){
       return;
     }
     if (el.id === 'origin' && active) {
+      if (canCompleteOrigin(active)) {
+        const next = el.value === '' ? null : Number(el.value);
+        if (refTaken(active, next)) return;
+        active.source = next;
+        mark();
+        redraw();
+        return;
+      }
+      if (!canEdit(active)) return;
       if (changedAllocation(active) && !window.confirm(tr("Reset this allocation?", "Recalculer la répartition pour cette origine ?"))) {
         el.value = active.source === null ? '' : String(active.source);
         return;

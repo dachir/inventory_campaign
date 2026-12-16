@@ -320,9 +320,91 @@ class TestDraftGeneration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verrouillée"):
             self.api.save_review("C", self.review.revision(), {"one": changed})
 
-    def test_direct_bulk_approval_cannot_skip_multi_warehouse_confirmation(self):
-        self.review = Review("C", list(self.review.raw.values()), set())
+    def _mock_save(self, raw):
+        self.review = Review("C", raw, set())
         self.api._load = lambda *args, **kwargs: (self.parent, self.review)
-        unprepared = cell_row("one", {"W": [5, 0, 0, 0], "P": [0, 0, 0, 3]}, 0)
-        with self.assertRaisesRegex(ValueError, "Préparez la répartition"):
-            self.api.save_review("C", self.review.revision(), {"one": confirmed(unprepared)})
+        self.api._persist = lambda *args: None
+
+    def test_all_tabs_compare_detail_with_retained_not_original_or_snapshot(self):
+        from copy import deepcopy
+        for tab in range(3):
+            with self.subTest(tab=tab):
+                raw = [line("one", stock=[stock("W", "A", 13), stock("P", "5K", 5)])]
+                if tab != 2:
+                    raw.append(line("two", "S2", quantities=(5 + tab, 0, 0, 0)))
+                self._mock_save(raw)
+                self.assertEqual(self.review.groups["one"][0], tab)
+                # Different warehouses, all four statuses, edited but never prepared.
+                retained = cell_row("one", {"W": [1, 1, 1, 0], "P": [0, 0, 0, 2 + tab]}, 0)
+                retained[6] = True
+                state = confirmed(retained)
+                if tab != 2:
+                    other = cell_row("two", {"W": [2, 0, 0, 0], "P": [0, 0, 0, 0]}, off=True)
+                    other[2] = 5 + tab  # An excluded row is outside the comparison.
+                    state[1].append(other)
+                bad = deepcopy(state)
+                bad[1][0][3][0] += 0.000001
+                bad[1][0][8][0][1][0] += 0.000001
+                rev = self.review.revision()
+                with self.assertRaisesRegex(ValueError, "total du détail"):
+                    self.api.save_review("C", rev, {"one": bad})
+                self.assertEqual(self.review.states, {})
+                self.assertEqual(self.review.revision(), rev)
+                self.api.save_review("C", rev, {"one": state})
+                self.assertEqual(sum(r["after"] for r in self.review.plan()["S1"]), 5 + tab)
+
+    def test_validate_zero_and_six_decimals(self):
+        for amounts in ([0, 0, 0, 0], [0.1, 0.2, 0.000001, 0]):
+            self._mock_save([line("one")])
+            state = confirmed(cell_row("one", {"W": amounts}))
+            self.api.save_review("C", self.review.revision(), {"one": state})
+            self.assertEqual(self.review.records["one"]["corrected_qty"], round(sum(amounts), 6))
+
+    def test_deferred_origin_is_the_only_edit_after_lock(self):
+        from copy import deepcopy
+        from inventory_campaign.utils.count_review import FIELD
+
+        raw = [line("one", stock=[stock("W", "5K", 5), stock("W", "A", 5)]),
+               line("two", "S2")]
+        self._mock_save(raw)
+        state = confirmed(cell_row("one", {"W": [3, 0, 0, 2]}, None),
+                          cell_row("two", {"W": [5, 0, 0, 0]}, off=True))
+        self.api.save_review("C", self.review.revision(), {"one": state})
+        self.assertEqual(self.review.records["one"]["warehouses"][0]["choice"]["5K"], 2)
+        for row in raw:
+            row[FIELD] = json.dumps(self.review.records[row["row_id"]])
+        self._mock_save(raw)
+        rev = self.review.revision()
+        for mode in ("session", "tab"):
+            with self.assertRaisesRegex(ValueError, "Origine"):
+                self.api.preview_generation("C", rev, mode)
+            with self.assertRaisesRegex(ValueError, "Origine"):
+                self.api.generate("C", rev, TODAY, mode)
+            with self.assertRaisesRegex(ValueError, "Origine"):
+                self.generate(mode)
+        self.assertFalse(self.frappe.documents)
+        change = deepcopy(state)
+        change[1][0][4] = 0
+        for ix in (0, 1):
+            invalid = deepcopy(change)
+            invalid[1][ix][7] = "changed"
+            with self.assertRaisesRegex(ValueError, "verrouillée"):
+                self.api.save_review("C", rev, {"one": invalid})
+        invalid = deepcopy(change)
+        invalid[1][0][4] = 9
+        with self.assertRaisesRegex(ValueError, "Origine invalide"):
+            self.api.save_review("C", rev, {"one": invalid})
+        self.frappe.session.user = "OriginChecker"
+        result = self.api.save_review("C", rev, {"one": change})
+        self.assertEqual(result["saved"], 1)
+        self.assertEqual(self.review.records["one"]["reviewed_by"], "Reviewer")
+        self.assertEqual(self.review.records["one"]["origin_confirmed_by"], "OriginChecker")
+        for row in raw:
+            row[FIELD] = json.dumps(self.review.records[row["row_id"]])
+        self._mock_save(raw)
+        for mode in ("session", "tab"):
+            self.assertEqual(self.api.preview_generation("C", result["revision"], mode)["retained"], 1)
+        other = deepcopy(change)
+        other[1][0][4] = 1
+        with self.assertRaisesRegex(ValueError, "verrouillée"):
+            self.api.save_review("C", result["revision"], {"one": other})
